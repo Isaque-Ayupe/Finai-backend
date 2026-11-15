@@ -2,7 +2,12 @@ import { Router, Request, Response } from 'express';
 import { extractUserId, query } from '../config/db';
 import { toContaEntity, toMetaEntity, toNotificacaoEntity } from '../adapters/legacyMapper';
 import {
+  createContaRecord,
+  createMetaRecord,
   createTransactionRecord,
+  deleteContaRecord,
+  deleteMetaRecord,
+  deleteTransactionRecord,
   getFinancialMetrics,
   listCategorias,
   listContas,
@@ -39,50 +44,25 @@ router.post('/contas', async (req: Request, res: Response) => {
     const userId = extractUserId(req);
     const body = req.body || {};
     const nome = String(body.NOME ?? body.nome ?? '').trim();
-    const rawTipo = String(body.TIPO_CONTA ?? body.tipo ?? 'corrente').trim();
-    const tipo = VALID_CONTA_TIPOS.has(rawTipo) ? rawTipo : 'corrente';
-    const instituicao = body.INSTITUICAO ?? body.instituicao ?? 'FinAI';
-    const saldoInicial = Number(body.SALDO_INICIAL ?? body.saldo_inicial ?? 0);
-    const moeda = String(body.MOEDA ?? body.moeda ?? 'BRL').slice(0, 3).toUpperCase();
-    const limiteCredito =
-      body.LIMITE_CREDITO !== undefined && body.LIMITE_CREDITO !== null && body.LIMITE_CREDITO !== ''
-        ? Number(body.LIMITE_CREDITO)
-        : null;
-    const diaFechamento = sanitizeDayOfMonth(body.DIA_FECHAMENTO_FATURA ?? body.dia_fechamento_fatura);
-    const diaVencimento = sanitizeDayOfMonth(body.DIA_VENCIMENTO_FATURA ?? body.dia_vencimento_fatura);
-    const rawCor = String(body.COR ?? body.cor ?? '#03bb85').trim();
-    const cor = /^#[0-9A-Fa-f]{6}$/.test(rawCor) ? rawCor : '#03bb85';
-
     if (!nome) {
       return res.status(400).json({ success: false, message: 'Nome da conta é obrigatório.' });
     }
 
-    const ins = await query(
-      `INSERT INTO conta (
-         id_usuario, nome, tipo, instituicao, saldo_inicial, moeda,
-         limite_credito, dia_fechamento_fatura, dia_vencimento_fatura, cor, ativa
-       ) VALUES ($1, $2, $3::tipo_conta, $4, $5, $6, $7, $8, $9, $10, true)
-       RETURNING *`,
-      [
-        userId,
-        nome.slice(0, 100),
-        tipo,
-        instituicao ? String(instituicao).slice(0, 100) : null,
-        Number.isFinite(saldoInicial) ? saldoInicial : 0,
-        moeda || 'BRL',
-        limiteCredito !== null && Number.isFinite(limiteCredito) && limiteCredito >= 0 ? limiteCredito : null,
-        diaFechamento,
-        diaVencimento,
-        cor,
-      ]
-    );
-
-    const conta = toContaEntity(ins.rows[0]);
-    await query(
-      `INSERT INTO log_auditoria (id_usuario, ator, acao, entidade, id_entidade, dados_depois)
-       VALUES ($1, 'usuario', 'criar', 'conta', $2, $3::jsonb)`,
-      [userId, conta.ID_CONTA, JSON.stringify({ nome: conta.NOME, tipo: conta.TIPO_CONTA })]
-    );
+    const conta = await createContaRecord(userId, {
+      nome,
+      tipo: body.TIPO_CONTA ?? body.tipo ?? 'corrente',
+      instituicao: body.INSTITUICAO ?? body.instituicao ?? 'FinAI',
+      saldoInicial: Number(body.SALDO_INICIAL ?? body.saldo_inicial ?? 0),
+      moeda: body.MOEDA ?? body.moeda ?? 'BRL',
+      limiteCredito:
+        body.LIMITE_CREDITO !== undefined && body.LIMITE_CREDITO !== null && body.LIMITE_CREDITO !== ''
+          ? Number(body.LIMITE_CREDITO)
+          : null,
+      diaFechamento: body.DIA_FECHAMENTO_FATURA ?? body.dia_fechamento_fatura,
+      diaVencimento: body.DIA_VENCIMENTO_FATURA ?? body.dia_vencimento_fatura,
+      cor: body.COR ?? body.cor ?? '#03bb85',
+      ator: 'usuario',
+    });
 
     return res.status(201).json({ success: true, conta });
   } catch (err: any) {
@@ -151,6 +131,26 @@ router.put('/contas/:id', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('PUT /api/contas/:id error:', err);
     return res.status(500).json({ success: false, message: 'Erro ao atualizar conta financeira.' });
+  }
+});
+
+router.delete('/contas/:id', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const idConta = Number(req.params.id);
+    if (!Number.isInteger(idConta) || idConta <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da conta inválido.' });
+    }
+
+    const conta = await deleteContaRecord(userId, idConta, 'usuario');
+    if (!conta) {
+      return res.status(404).json({ success: false, message: 'Conta não encontrada.' });
+    }
+
+    return res.json({ success: true, idConta, conta });
+  } catch (err: any) {
+    console.error('DELETE /api/contas/:id error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao excluir conta financeira.' });
   }
 });
 
@@ -227,6 +227,26 @@ router.post('/transacoes', async (req: Request, res: Response) => {
   }
 });
 
+router.delete('/transacoes/:id', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const idTransacao = Number(req.params.id);
+    if (!Number.isInteger(idTransacao) || idTransacao <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da transação inválido.' });
+    }
+
+    const deleted = await deleteTransactionRecord(userId, idTransacao, 'usuario');
+    if (!deleted) {
+      return res.status(404).json({ success: false, message: 'Transação não encontrada.' });
+    }
+
+    return res.json({ success: true, idTransacao, transacao: deleted });
+  } catch (err: any) {
+    console.error('DELETE /api/transacoes/:id error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao excluir transação.' });
+  }
+});
+
 router.get('/metrics', async (req: Request, res: Response) => {
   try {
     const userId = extractUserId(req);
@@ -254,57 +274,23 @@ router.post('/metas', async (req: Request, res: Response) => {
     const userId = extractUserId(req);
     const body = req.body || {};
     const titulo = String(body.TITULO ?? body.titulo ?? '').trim();
-    const descricao = body.DESCRICAO ?? body.descricao ?? null;
     const valorAlvo = Number(body.VALOR_ALVO ?? body.valor_alvo ?? 0);
-    const valorAtual = Number(body.VALOR_ATUAL ?? body.valor_atual ?? 0);
-    const idCategoria = body.ID_CATEGORIA ? Number(body.ID_CATEGORIA) : 7;
 
     if (!titulo || !Number.isFinite(valorAlvo) || valorAlvo <= 0) {
       return res.status(400).json({ success: false, message: 'Título e valor alvo positivo são obrigatórios.' });
     }
 
-    const startDate =
-      body.DATA_INICIO && /^\d{4}-\d{2}-\d{2}/.test(String(body.DATA_INICIO))
-        ? String(body.DATA_INICIO).slice(0, 10)
-        : new Date().toISOString().split('T')[0];
-
-    let targetDate: string | null =
-      body.DATA_ALVO && /^\d{4}-\d{2}-\d{2}/.test(String(body.DATA_ALVO))
-        ? String(body.DATA_ALVO).slice(0, 10)
-        : null;
-
-    if (targetDate && targetDate < startDate) {
-      targetDate = startDate;
-    }
-
-    const rawStatus = String(body.STATUS ?? 'A');
-    const status = rawStatus === 'C' || rawStatus === 'concluida' ? 'concluida' : 'ativa';
-
-    const ins = await query(
-      `INSERT INTO meta (
-         id_usuario, id_categoria, titulo, descricao, valor_alvo, valor_atual,
-         moeda, data_inicio, data_alvo, status
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'BRL', $7, $8, $9::status_meta)
-       RETURNING *`,
-      [
-        userId,
-        idCategoria,
-        titulo.slice(0, 150),
-        descricao ? String(descricao).slice(0, 500) : null,
-        valorAlvo,
-        Number.isFinite(valorAtual) && valorAtual >= 0 ? valorAtual : 0,
-        startDate,
-        targetDate,
-        status,
-      ]
-    );
-
-    const meta = toMetaEntity(ins.rows[0]);
-    await query(
-      `INSERT INTO log_auditoria (id_usuario, ator, acao, entidade, id_entidade, dados_depois)
-       VALUES ($1, 'usuario', 'criar', 'meta', $2, $3::jsonb)`,
-      [userId, meta.ID_META, JSON.stringify({ titulo: meta.TITULO, valorAlvo: meta.VALOR_ALVO })]
-    );
+    const meta = await createMetaRecord(userId, {
+      titulo,
+      descricao: body.DESCRICAO ?? body.descricao ?? null,
+      valorAlvo,
+      valorAtual: Number(body.VALOR_ATUAL ?? body.valor_atual ?? 0),
+      dataInicio: body.DATA_INICIO,
+      dataAlvo: body.DATA_ALVO,
+      idCategoria: body.ID_CATEGORIA ? Number(body.ID_CATEGORIA) : 7,
+      status: body.STATUS ?? 'A',
+      ator: 'usuario',
+    });
 
     return res.status(201).json({ success: true, meta });
   } catch (err: any) {
@@ -376,20 +362,10 @@ router.delete('/metas/:id', async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'ID da meta inválido.' });
     }
 
-    const del = await query(
-      'DELETE FROM meta WHERE id_meta = $1 AND id_usuario = $2 RETURNING id_meta',
-      [idMeta, userId]
-    );
-
-    if (del.rows.length === 0) {
+    const deleted = await deleteMetaRecord(userId, { idMeta, ator: 'usuario' });
+    if (!deleted) {
       return res.status(404).json({ success: false, message: 'Meta não encontrada.' });
     }
-
-    await query(
-      `INSERT INTO log_auditoria (id_usuario, ator, acao, entidade, id_entidade, dados_depois)
-       VALUES ($1, 'usuario', 'excluir', 'meta', $2, '{"deleted": true}'::jsonb)`,
-      [userId, idMeta]
-    );
 
     return res.json({ success: true, idMeta });
   } catch (err: any) {
