@@ -12,16 +12,16 @@ services:
       DB_PORT: 5432
       DB_NAME: FINai
       DB_USER: postgres
-      DB_PASSWORD: ${DB_PASSWORD:-finai#20@26}
-      DATABASE_URL: postgresql://postgres:finai%2320%4026@finai-postgres:5432/FINai
-      CPF_ENCRYPTION_KEY: ${CPF_ENCRYPTION_KEY:-finai_dev_lgpd_key_2026}
-      CPF_HMAC_KEY: ${CPF_HMAC_KEY:-finai#20@26}
+      DB_PASSWORD: ${DB_PASSWORD:}
+      DATABASE_URL: postgresql://postgres:${DB_PASSWORD}:5432/FINai
+      CPF_ENCRYPTION_KEY: ${CPF_ENCRYPTION_KEY:}
+      CPF_HMAC_KEY: ${CPF_HMAC_KEY:}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173,http://localhost:3000}
     ports:
       - "3001:3001"
     healthcheck:
-      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      test: [ "CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\"" ]
       interval: 5s
       timeout: 5s
       retries: 10
