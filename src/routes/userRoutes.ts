@@ -52,22 +52,25 @@ router.put('/pessoa', async (req: Request, res: Response) => {
     }
 
     const cpfDigits = rawCpf !== undefined ? normalizeCpfDigits(rawCpf) : '';
+    const fotoProvided = fotoUrl !== undefined;
+    const cleanFoto = fotoProvided && fotoUrl ? String(fotoUrl).trim() : null;
 
     const updated = await query(
       `UPDATE usuario
        SET nome = COALESCE($2, nome),
            email = COALESCE($3, email),
-           foto_url = COALESCE($4, foto_url),
-           cpf_criptografado = CASE WHEN $5 <> '' THEN pgp_sym_encrypt($5, $6) ELSE cpf_criptografado END,
-           cpf_hash = CASE WHEN $5 <> '' THEN encode(hmac($5, $7, 'sha256'), 'hex') ELSE cpf_hash END,
+           foto_url = CASE WHEN $4::boolean THEN $5 ELSE foto_url END,
+           cpf_criptografado = CASE WHEN $6 <> '' THEN pgp_sym_encrypt($6, $7) ELSE cpf_criptografado END,
+           cpf_hash = CASE WHEN $6 <> '' THEN encode(hmac($6, $8, 'sha256'), 'hex') ELSE cpf_hash END,
            atualizado_em = now()
        WHERE id_usuario = $1 AND excluido_em IS NULL
-       RETURNING *, pgp_sym_decrypt(cpf_criptografado, $6) AS cpf_decrypted`,
+       RETURNING *, pgp_sym_decrypt(cpf_criptografado, $7) AS cpf_decrypted`,
       [
         userId,
         nome !== undefined ? String(nome).trim() : null,
         email !== undefined ? String(email).trim() : null,
-        fotoUrl !== undefined ? (fotoUrl ? String(fotoUrl) : null) : null,
+        fotoProvided,
+        cleanFoto,
         cpfDigits,
         CPF_ENCRYPTION_KEY,
         CPF_HMAC_KEY,

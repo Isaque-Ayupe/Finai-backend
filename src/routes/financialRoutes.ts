@@ -2,11 +2,15 @@ import { Router, Request, Response } from 'express';
 import { extractUserId, query } from '../config/db';
 import { toContaEntity, toMetaEntity, toNotificacaoEntity } from '../adapters/legacyMapper';
 import {
+  aportarMetaRecord,
   createContaRecord,
   createMetaRecord,
+  createParcelamentoRecord,
+  createRecorrenciaRecord,
   createTransactionRecord,
   deleteContaRecord,
   deleteMetaRecord,
+  deleteParcelamentoRecord,
   deleteTransactionRecord,
   getFinancialMetrics,
   listCategorias,
@@ -15,6 +19,10 @@ import {
   listMetas,
   listNotificacoes,
   listOrcamentosWithSpent,
+  listParcelamentos,
+  listRecorrencias,
+  updateContaRecord,
+  updateParcelamentoRecord,
 } from '../services/financialService';
 
 const router = Router();
@@ -48,6 +56,23 @@ router.post('/contas', async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'Nome da conta é obrigatório.' });
     }
 
+    const temCartaoCredito =
+      body.temCartaoCredito !== undefined
+        ? Boolean(body.temCartaoCredito)
+        : body.tem_cartao_credito !== undefined
+        ? Boolean(body.tem_cartao_credito)
+        : body.TEM_CARTAO_CREDITO !== undefined
+        ? Boolean(body.TEM_CARTAO_CREDITO)
+        : false;
+    const temCartaoDebito =
+      body.temCartaoDebito !== undefined
+        ? Boolean(body.temCartaoDebito)
+        : body.tem_cartao_debito !== undefined
+        ? Boolean(body.tem_cartao_debito)
+        : body.TEM_CARTAO_DEBITO !== undefined
+        ? Boolean(body.TEM_CARTAO_DEBITO)
+        : true;
+
     const conta = await createContaRecord(userId, {
       nome,
       tipo: body.TIPO_CONTA ?? body.tipo ?? 'corrente',
@@ -61,6 +86,8 @@ router.post('/contas', async (req: Request, res: Response) => {
       diaFechamento: body.DIA_FECHAMENTO_FATURA ?? body.dia_fechamento_fatura,
       diaVencimento: body.DIA_VENCIMENTO_FATURA ?? body.dia_vencimento_fatura,
       cor: body.COR ?? body.cor ?? '#03bb85',
+      temCartaoCredito,
+      temCartaoDebito,
       ator: 'usuario',
     });
 
@@ -80,54 +107,43 @@ router.put('/contas/:id', async (req: Request, res: Response) => {
     }
 
     const body = req.body || {};
-    const nome = body.NOME ?? body.nome ?? null;
-    const rawTipo = body.TIPO_CONTA ?? body.tipo;
-    const tipo = rawTipo && VALID_CONTA_TIPOS.has(String(rawTipo)) ? String(rawTipo) : null;
-    const instituicao = body.INSTITUICAO ?? body.instituicao ?? null;
-    const saldoInicial =
-      body.SALDO_INICIAL !== undefined && body.SALDO_INICIAL !== null ? Number(body.SALDO_INICIAL) : null;
-    const limiteCredito =
-      body.LIMITE_CREDITO !== undefined && body.LIMITE_CREDITO !== null ? Number(body.LIMITE_CREDITO) : null;
-    const diaFechamento = sanitizeDayOfMonth(body.DIA_FECHAMENTO_FATURA ?? body.dia_fechamento_fatura);
-    const diaVencimento = sanitizeDayOfMonth(body.DIA_VENCIMENTO_FATURA ?? body.dia_vencimento_fatura);
-    const rawCor = body.COR ?? body.cor;
-    const cor = rawCor && /^#[0-9A-Fa-f]{6}$/.test(String(rawCor).trim()) ? String(rawCor).trim() : null;
-    const ativa = body.ATIVA !== undefined ? Boolean(body.ATIVA) : null;
+    const temCartaoCredito =
+      body.temCartaoCredito !== undefined
+        ? Boolean(body.temCartaoCredito)
+        : body.tem_cartao_credito !== undefined
+        ? Boolean(body.tem_cartao_credito)
+        : body.TEM_CARTAO_CREDITO !== undefined
+        ? Boolean(body.TEM_CARTAO_CREDITO)
+        : null;
+    const temCartaoDebito =
+      body.temCartaoDebito !== undefined
+        ? Boolean(body.temCartaoDebito)
+        : body.tem_cartao_debito !== undefined
+        ? Boolean(body.tem_cartao_debito)
+        : body.TEM_CARTAO_DEBITO !== undefined
+        ? Boolean(body.TEM_CARTAO_DEBITO)
+        : null;
 
-    const upd = await query(
-      `UPDATE conta
-       SET nome = COALESCE($3, nome),
-           tipo = COALESCE($4::tipo_conta, tipo),
-           instituicao = COALESCE($5, instituicao),
-           saldo_inicial = COALESCE($6, saldo_inicial),
-           limite_credito = COALESCE($7, limite_credito),
-           dia_fechamento_fatura = COALESCE($8, dia_fechamento_fatura),
-           dia_vencimento_fatura = COALESCE($9, dia_vencimento_fatura),
-           cor = COALESCE($10, cor),
-           ativa = COALESCE($11, ativa),
-           atualizado_em = now()
-       WHERE id_conta = $1 AND id_usuario = $2 AND excluido_em IS NULL
-       RETURNING *`,
-      [
-        idConta,
-        userId,
-        nome !== null ? String(nome).trim().slice(0, 100) : null,
-        tipo,
-        instituicao !== null ? String(instituicao).slice(0, 100) : null,
-        saldoInicial !== null && Number.isFinite(saldoInicial) ? saldoInicial : null,
-        limiteCredito !== null && Number.isFinite(limiteCredito) && limiteCredito >= 0 ? limiteCredito : null,
-        diaFechamento,
-        diaVencimento,
-        cor,
-        ativa,
-      ]
-    );
+    const conta = await updateContaRecord(userId, idConta, {
+      nome: body.NOME ?? body.nome,
+      tipo: body.TIPO_CONTA ?? body.tipo,
+      instituicao: body.INSTITUICAO ?? body.instituicao,
+      saldoInicial: body.SALDO_INICIAL ?? body.saldo_inicial,
+      limiteCredito: body.LIMITE_CREDITO ?? body.limite_credito,
+      diaFechamento: body.DIA_FECHAMENTO_FATURA ?? body.dia_fechamento_fatura,
+      diaVencimento: body.DIA_VENCIMENTO_FATURA ?? body.dia_vencimento_fatura,
+      cor: body.COR ?? body.cor,
+      ativa: body.ATIVA !== undefined ? Boolean(body.ATIVA) : null,
+      temCartaoCredito,
+      temCartaoDebito,
+      ator: 'usuario',
+    });
 
-    if (upd.rows.length === 0) {
+    if (!conta) {
       return res.status(404).json({ success: false, message: 'Conta não encontrada.' });
     }
 
-    return res.json({ success: true, conta: toContaEntity(upd.rows[0]) });
+    return res.json({ success: true, conta });
   } catch (err: any) {
     console.error('PUT /api/contas/:id error:', err);
     return res.status(500).json({ success: false, message: 'Erro ao atualizar conta financeira.' });
@@ -207,6 +223,31 @@ router.post('/transacoes', async (req: Request, res: Response) => {
     const status = body.STATUS ?? body.status ?? 'confirmada';
     const origem = body.origem === 'agente_ia' ? 'agente_ia' : 'manual';
 
+    const rawRec = body.recorrencia ?? body.RECORRENCIA;
+    let recorrencia = undefined;
+    if (rawRec && typeof rawRec === 'object') {
+      const rawFreq = String(rawRec.frequencia ?? rawRec.FREQUENCIA ?? 'mensal').toLowerCase();
+      const frequencia = ['diaria', 'semanal', 'mensal', 'anual'].includes(rawFreq)
+        ? (rawFreq as 'diaria' | 'semanal' | 'mensal' | 'anual')
+        : 'mensal';
+      recorrencia = {
+        frequencia,
+        intervalo: rawRec.intervalo !== undefined ? Number(rawRec.intervalo) : undefined,
+        diaReferencia:
+          rawRec.diaReferencia ?? rawRec.dia_referencia ?? rawRec.DIA_REFERENCIA
+            ? Number(rawRec.diaReferencia ?? rawRec.dia_referencia ?? rawRec.DIA_REFERENCIA)
+            : undefined,
+        dataInicio:
+          rawRec.dataInicio ?? rawRec.data_inicio ?? rawRec.DATA_INICIO
+            ? String(rawRec.dataInicio ?? rawRec.data_inicio ?? rawRec.DATA_INICIO)
+            : undefined,
+        dataFim:
+          rawRec.dataFim ?? rawRec.data_fim ?? rawRec.DATA_FIM
+            ? String(rawRec.dataFim ?? rawRec.data_fim ?? rawRec.DATA_FIM)
+            : undefined,
+      };
+    }
+
     const transacao = await createTransactionRecord({
       idUsuario: userId,
       idConta: rawConta ? Number(rawConta) : undefined,
@@ -218,12 +259,103 @@ router.post('/transacoes', async (req: Request, res: Response) => {
       formaPagamento: String(formaPagamento),
       status,
       origem,
+      recorrencia,
     });
 
     return res.status(201).json({ success: true, transacao });
   } catch (err: any) {
     console.error('POST /api/transacoes error:', err);
     return res.status(400).json({ success: false, message: err?.message || 'Erro ao criar transação.' });
+  }
+});
+
+router.get('/recorrencias', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const recorrencias = await listRecorrencias(userId);
+    return res.json({ success: true, recorrencias });
+  } catch (err: any) {
+    console.error('GET /api/recorrencias error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao listar recorrências.' });
+  }
+});
+
+router.post('/recorrencias', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const body = req.body || {};
+    const valor = Number(body.valor ?? body.VALOR ?? body.amount ?? 0);
+    if (!Number.isFinite(valor) || valor <= 0) {
+      return res.status(400).json({ success: false, message: 'O valor da recorrência deve ser maior que zero.' });
+    }
+
+    const rawFreq = String(body.frequencia ?? body.FREQUENCIA ?? 'mensal').toLowerCase();
+    const frequencia = ['diaria', 'semanal', 'mensal', 'anual'].includes(rawFreq)
+      ? (rawFreq as 'diaria' | 'semanal' | 'mensal' | 'anual')
+      : 'mensal';
+
+    const rawTipo = String(body.tipo ?? body.TIPO ?? 'despesa').toLowerCase();
+    const tipo =
+      rawTipo === 'receita' || rawTipo === 'e'
+        ? 'receita'
+        : rawTipo === 'transferencia'
+        ? 'transferencia'
+        : 'despesa';
+
+    const recorrencia = await createRecorrenciaRecord({
+      idUsuario: userId,
+      idConta:
+        body.id_conta ?? body.ID_CONTA ?? body.idConta
+          ? Number(body.id_conta ?? body.ID_CONTA ?? body.idConta)
+          : undefined,
+      idCategoria:
+        body.id_categoria ?? body.ID_CATEGORIA ?? body.idCategoria
+          ? Number(body.id_categoria ?? body.ID_CATEGORIA ?? body.idCategoria)
+          : undefined,
+      tipo,
+      descricao: body.descricao ?? body.DESCRICAO ?? body.description,
+      valor,
+      frequencia,
+      intervalo: body.intervalo ?? body.INTERVALO ? Number(body.intervalo ?? body.INTERVALO) : 1,
+      diaReferencia:
+        body.dia_referencia ?? body.DIA_REFERENCIA ?? body.diaReferencia
+          ? Number(body.dia_referencia ?? body.DIA_REFERENCIA ?? body.diaReferencia)
+          : undefined,
+      dataInicio:
+        body.data_inicio ?? body.DATA_INICIO ?? body.dataInicio
+          ? String(body.data_inicio ?? body.DATA_INICIO ?? body.dataInicio)
+          : undefined,
+      dataFim:
+        body.data_fim ?? body.DATA_FIM ?? body.dataFim
+          ? String(body.data_fim ?? body.DATA_FIM ?? body.dataFim)
+          : undefined,
+    });
+
+    return res.status(201).json({ success: true, recorrencia });
+  } catch (err: any) {
+    console.error('POST /api/recorrencias error:', err);
+    return res.status(400).json({ success: false, message: err?.message || 'Erro ao criar recorrência.' });
+  }
+});
+
+router.delete('/recorrencias/:id', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const idRecorrencia = Number(req.params.id);
+    if (!Number.isInteger(idRecorrencia) || idRecorrencia <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da recorrência inválido.' });
+    }
+    const del = await query(
+      'DELETE FROM recorrencia WHERE id_recorrencia = $1 AND id_usuario = $2 RETURNING id_recorrencia',
+      [idRecorrencia, userId]
+    );
+    if (del.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Recorrência não encontrada.' });
+    }
+    return res.json({ success: true, idRecorrencia });
+  } catch (err: any) {
+    console.error('DELETE /api/recorrencias/:id error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao remover recorrência.' });
   }
 });
 
@@ -308,11 +440,21 @@ router.put('/metas/:id', async (req: Request, res: Response) => {
     }
 
     const body = req.body || {};
-    const titulo = body.TITULO ?? body.titulo ?? null;
-    const descricao = body.DESCRICAO ?? body.descricao ?? null;
-    const valorAlvo = body.VALOR_ALVO !== undefined ? Number(body.VALOR_ALVO) : null;
-    const valorAtual = body.VALOR_ATUAL !== undefined ? Number(body.VALOR_ATUAL) : null;
-    const rawStatus = body.STATUS;
+    const titulo = body.TITULO ?? body.titulo ?? body.title ?? null;
+    const descricao = body.DESCRICAO ?? body.descricao ?? body.description ?? null;
+    const rawValorAlvo = body.VALOR_ALVO ?? body.valor_alvo ?? body.targetValue ?? body.target_value;
+    const valorAlvo = rawValorAlvo !== undefined && rawValorAlvo !== null ? Number(rawValorAlvo) : null;
+    const rawValorAtual = body.VALOR_ATUAL ?? body.valor_atual ?? body.currentValue ?? body.current_value;
+    const valorAtual = rawValorAtual !== undefined && rawValorAtual !== null ? Number(rawValorAtual) : null;
+
+    const rawDataAlvo = body.DATA_ALVO ?? body.data_alvo ?? body.dataAlvo ?? body.targetDate ?? body.target_date;
+    const dataAlvoProvided = rawDataAlvo !== undefined;
+    const cleanDataAlvo =
+      dataAlvoProvided && rawDataAlvo && /^\d{4}-\d{2}-\d{2}/.test(String(rawDataAlvo))
+        ? String(rawDataAlvo).slice(0, 10)
+        : null;
+
+    const rawStatus = body.STATUS ?? body.status;
     const status =
       rawStatus === 'C' || rawStatus === 'concluida'
         ? 'concluida'
@@ -328,17 +470,20 @@ router.put('/metas/:id', async (req: Request, res: Response) => {
            descricao = COALESCE($4, descricao),
            valor_alvo = COALESCE($5, valor_alvo),
            valor_atual = COALESCE($6, valor_atual),
-           status = COALESCE($7::status_meta, status),
+           data_alvo = CASE WHEN $7::boolean THEN $8::date ELSE data_alvo END,
+           status = COALESCE($9::status_meta, status),
            atualizado_em = now()
        WHERE id_meta = $1 AND id_usuario = $2
        RETURNING *`,
       [
         idMeta,
         userId,
-        titulo !== null ? String(titulo).slice(0, 150) : null,
-        descricao !== null ? String(descricao).slice(0, 500) : null,
+        titulo !== null ? String(titulo).trim().slice(0, 150) : null,
+        descricao !== null ? String(descricao).trim().slice(0, 500) : null,
         valorAlvo !== null && Number.isFinite(valorAlvo) && valorAlvo > 0 ? valorAlvo : null,
         valorAtual !== null && Number.isFinite(valorAtual) && valorAtual >= 0 ? valorAtual : null,
+        dataAlvoProvided,
+        cleanDataAlvo,
         status,
       ]
     );
@@ -371,6 +516,39 @@ router.delete('/metas/:id', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('DELETE /api/metas/:id error:', err);
     return res.status(500).json({ success: false, message: 'Erro ao remover meta.' });
+  }
+});
+
+router.post('/metas/:id/aporte', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const idMeta = Number(req.params.id);
+    if (!Number.isInteger(idMeta) || idMeta <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da meta inválido.' });
+    }
+
+    const { idConta, valor, data } = req.body || {};
+    const parsedIdConta = Number(idConta);
+    const parsedValor = Number(valor);
+
+    if (!Number.isInteger(parsedIdConta) || parsedIdConta <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da conta é obrigatório e deve ser válido.' });
+    }
+    if (!Number.isFinite(parsedValor) || parsedValor <= 0) {
+      return res.status(400).json({ success: false, message: 'Valor do aporte deve ser um número positivo.' });
+    }
+
+    const result = await aportarMetaRecord(userId, idMeta, {
+      idConta: parsedIdConta,
+      valor: parsedValor,
+      data: data ? String(data) : undefined,
+      ator: 'usuario',
+    });
+
+    return res.status(200).json(result);
+  } catch (err: any) {
+    console.error('POST /api/metas/:id/aporte error:', err);
+    return res.status(400).json({ success: false, message: err.message || 'Erro ao realizar aporte na meta.' });
   }
 });
 
@@ -420,6 +598,124 @@ router.patch('/notificacoes/:id/read', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('PATCH /api/notificacoes/:id/read error:', err);
     return res.status(500).json({ success: false, message: 'Erro ao marcar notificação como lida.' });
+  }
+});
+
+router.get('/parcelamentos', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const parcelamentos = await listParcelamentos(userId);
+    return res.json({ success: true, parcelamentos });
+  } catch (err: any) {
+    console.error('GET /api/parcelamentos error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao listar parcelamentos.' });
+  }
+});
+
+router.post('/parcelamentos', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const body = req.body || {};
+
+    const descricao = body.descricao ?? body.DESCRICAO ?? body.description;
+    const valorTotal = Number(body.valorTotal ?? body.valor_total ?? body.VALOR_TOTAL ?? body.amount ?? 0);
+    const totalParcelas = Number(
+      body.totalParcelas ?? body.total_parcelas ?? body.TOTAL_PARCELAS ?? body.installments ?? 0
+    );
+    const valorEntrada = Number(body.valorEntrada ?? body.valor_entrada ?? body.VALOR_ENTRADA ?? 0);
+    const idConta = Number(body.idConta ?? body.id_conta ?? body.ID_CONTA ?? 0);
+    const idCategoria =
+      body.idCategoria ?? body.id_categoria ?? body.ID_CATEGORIA
+        ? Number(body.idCategoria ?? body.id_categoria ?? body.ID_CATEGORIA)
+        : undefined;
+    const dataPrimeiraParcela = body.dataPrimeiraParcela ?? body.data_primeira_parcela ?? body.DATA_PRIMEIRA_PARCELA;
+
+    if (!descricao || String(descricao).trim() === '') {
+      return res.status(400).json({ success: false, message: 'Descrição do parcelamento é obrigatória.' });
+    }
+    if (!Number.isFinite(valorTotal) || valorTotal <= 0) {
+      return res.status(400).json({ success: false, message: 'Valor total deve ser maior que zero.' });
+    }
+    if (!Number.isInteger(totalParcelas) || totalParcelas < 2) {
+      return res.status(400).json({ success: false, message: 'Total de parcelas deve ser no mínimo 2.' });
+    }
+    if (!Number.isInteger(idConta) || idConta <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da conta é obrigatório e deve ser válido.' });
+    }
+
+    const result = await createParcelamentoRecord(userId, {
+      descricao: String(descricao).trim(),
+      valorTotal,
+      totalParcelas,
+      valorEntrada,
+      idConta,
+      idCategoria,
+      dataPrimeiraParcela: dataPrimeiraParcela ? String(dataPrimeiraParcela) : undefined,
+      ator: 'usuario',
+    });
+
+    return res.status(201).json(result);
+  } catch (err: any) {
+    console.error('POST /api/parcelamentos error:', err);
+    return res.status(400).json({ success: false, message: err?.message || 'Erro ao criar parcelamento.' });
+  }
+});
+
+router.put('/parcelamentos/:id', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const idParcelamento = Number(req.params.id);
+    if (!Number.isInteger(idParcelamento) || idParcelamento <= 0) {
+      return res.status(400).json({ success: false, message: 'ID do parcelamento inválido.' });
+    }
+
+    const body = req.body || {};
+    const descricao = body.descricao ?? body.DESCRICAO;
+    const valorEntrada =
+      body.valorEntrada !== undefined || body.valor_entrada !== undefined || body.VALOR_ENTRADA !== undefined
+        ? Number(body.valorEntrada ?? body.valor_entrada ?? body.VALOR_ENTRADA)
+        : undefined;
+    const valorParcela =
+      body.valorParcela !== undefined || body.valor_parcela !== undefined || body.VALOR_PARCELA !== undefined
+        ? Number(body.valorParcela ?? body.valor_parcela ?? body.VALOR_PARCELA)
+        : undefined;
+    const totalParcelas =
+      body.totalParcelas !== undefined || body.total_parcelas !== undefined || body.TOTAL_PARCELAS !== undefined
+        ? Number(body.totalParcelas ?? body.total_parcelas ?? body.TOTAL_PARCELAS)
+        : undefined;
+
+    const result = await updateParcelamentoRecord(userId, idParcelamento, {
+      descricao: descricao !== undefined ? String(descricao).trim() : undefined,
+      valorEntrada,
+      valorParcela,
+      totalParcelas,
+      ator: 'usuario',
+    });
+
+    return res.json(result);
+  } catch (err: any) {
+    console.error('PUT /api/parcelamentos/:id error:', err);
+    return res.status(400).json({ success: false, message: err?.message || 'Erro ao atualizar parcelamento.' });
+  }
+});
+
+router.delete('/parcelamentos/:id', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const idParcelamento = Number(req.params.id);
+    if (!Number.isInteger(idParcelamento) || idParcelamento <= 0) {
+      return res.status(400).json({ success: false, message: 'ID do parcelamento inválido.' });
+    }
+
+    const deleted = await deleteParcelamentoRecord(userId, idParcelamento, 'usuario');
+    if (!deleted) {
+      return res.status(404).json({ success: false, message: 'Parcelamento não encontrado.' });
+    }
+
+    return res.json({ success: true, idParcelamento });
+  } catch (err: any) {
+    console.error('DELETE /api/parcelamentos/:id error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao desativar parcelamento.' });
   }
 });
 

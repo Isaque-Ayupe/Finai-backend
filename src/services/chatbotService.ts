@@ -96,8 +96,9 @@ function parsePercentageFromText(text: string): number | null {
 function extractCleanDescription(userText: string, tipo: 'receita' | 'despesa', accountName?: string): string {
   let cleaned = userText
     .replace(/^(por favor|oi|ol[áa]|finai|gerente|e[ií])[\s,]*/gi, '')
-    .replace(/r\$\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\br\$\s*\d+(?:[.,]\d{1,2})?/gi, '')
-    .replace(/\b(registre|registra|lance|lan[çc]a|adicione|adiciona|cadastre|insira|anote|coloque)\b/gi, '')
+    .replace(/r\$\s*(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)/gi, '')
+    .replace(/\b(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(reais|pila|brl)?\b/gi, '')
+    .replace(/\b(registrar|registre|registra|lan[çc]ar|lan[çc]e|lan[çc]a|adicionar|adicione|adiciona|cadastrar|cadastre|cadastra|inserir|insira|anotar|anote|colocar|coloque)\b/gi, '')
     .replace(/\b(uma?|nova?|novo)\s+(entrada|sa[íi]da|despesa|receita|gasto|lan[çc]amento)\b/gi, '')
     .replace(/\b(entrada|sa[íi]da|despesa|receita|gasto|lan[çc]amento)\b/gi, '')
     .replace(/\b(no valor de|valor de|reais|pila|na categoria|categoria)\b/gi, '');
@@ -114,10 +115,9 @@ function extractCleanDescription(userText: string, tipo: 'receita' | 'despesa', 
 
   cleaned = cleaned
     .replace(/\b(hoje|ontem|agora|por favor)\b/gi, '')
-    .replace(/^\s*(de|da|do|no|na|em|para|pra|com)\s+/i, (match, prep) => {
-      const p = String(prep).toLowerCase();
-      return p === 'em' || p === 'no' || p === 'na' ? `${p} ` : '';
-    })
+    .replace(/^\s*(de|da|do|para|pra|com)\s+/i, '')
+    .replace(/^\s*(de|da|do|para|pra|com)\s+/i, '')
+    .replace(/^\s*(no|na|em)\s+/i, (match) => match.trim() + ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -189,61 +189,132 @@ function resolveCategoryId(
   return 10;
 }
 
-async function ensureSessionForUser(idUsuario: number): Promise<{ idAgente: number; idSessao: number }> {
-  const existing = await query(
-    `SELECT a.id_agente, s.id_sessao
-     FROM ia_agente a
-     LEFT JOIN ia_sessao s ON s.id_agente = a.id_agente
-     WHERE a.id_usuario = $1 AND a.ativo = true
-     ORDER BY s.iniciada_em DESC NULLS LAST, a.id_agente ASC
-     LIMIT 1`,
-    [idUsuario]
+export async function listUserSessions(idUsuario: number) {
+  const { idAgente } = await ensureSessionForUser(idUsuario);
+  const res = await query(
+    `SELECT 
+       s.id_sessao,
+       s.uuid,
+       s.canal,
+       s.iniciada_em,
+       COALESCE(NULLIF(s.resumo, ''), 'Nova Conversa') AS resumo,
+       (SELECT COUNT(*) FROM ia_mensagem m WHERE m.id_sessao = s.id_sessao) AS message_count,
+       (SELECT m.conteudo FROM ia_mensagem m WHERE m.id_sessao = s.id_sessao ORDER BY m.sequencia DESC, m.id_mensagem DESC LIMIT 1) AS last_message,
+       (SELECT m.criado_em FROM ia_mensagem m WHERE m.id_sessao = s.id_sessao ORDER BY m.sequencia DESC, m.id_mensagem DESC LIMIT 1) AS last_message_at
+     FROM ia_sessao s
+     WHERE s.id_agente = $1
+     ORDER BY COALESCE(
+       (SELECT m.criado_em FROM ia_mensagem m WHERE m.id_sessao = s.id_sessao ORDER BY m.sequencia DESC, m.id_mensagem DESC LIMIT 1),
+       s.iniciada_em
+     ) DESC`,
+    [idAgente]
+  );
+  return res.rows.map((r) => ({
+    id_sessao: Number(r.id_sessao),
+    uuid: r.uuid,
+    canal: r.canal,
+    iniciada_em: toIsoDateTime(r.iniciada_em),
+    resumo: r.resumo,
+    message_count: Number(r.message_count || 0),
+    last_message: r.last_message || '',
+    last_message_at: r.last_message_at ? toIsoDateTime(r.last_message_at) : toIsoDateTime(r.iniciada_em),
+  }));
+}
+
+export async function createUserSession(idUsuario: number, title?: string) {
+  const { idAgente } = await ensureSessionForUser(idUsuario);
+  const uRes = await query('SELECT nome FROM usuario WHERE id_usuario = $1', [idUsuario]);
+  const userName = uRes.rows[0]?.nome || 'Cliente';
+  const sessionTitle = title || 'Nova Conversa';
+
+  const sRes = await query(
+    `INSERT INTO ia_sessao (id_agente, canal, resumo) VALUES ($1, 'web', $2) RETURNING id_sessao, uuid, iniciada_em, resumo`,
+    [idAgente, sessionTitle]
+  );
+  const newId = Number(sRes.rows[0].id_sessao);
+
+  const initialMsg = `Olá, ${userName}! Sou seu Gerente Financeiro FinAI. Como posso te ajudar com seus lançamentos, metas ou planejamento financeiro nesta conversa?`;
+  await query(
+    `INSERT INTO ia_mensagem (id_sessao, id_modelo, sequencia, papel, conteudo, tokens_entrada, tokens_saida, latencia_ms)
+     VALUES ($1, 1, 1, 'agente', $2, 0, 40, 100)`,
+    [newId, initialMsg]
   );
 
-  let idAgente: number;
-  let idSessao: number | null = null;
+  return {
+    id_sessao: newId,
+    uuid: sRes.rows[0].uuid,
+    canal: 'web',
+    iniciada_em: toIsoDateTime(sRes.rows[0].iniciada_em),
+    resumo: sessionTitle,
+    message_count: 1,
+    last_message: initialMsg,
+    last_message_at: toIsoDateTime(sRes.rows[0].iniciada_em),
+  };
+}
 
-  if (existing.rows.length > 0) {
-    idAgente = Number(existing.rows[0].id_agente);
-    idSessao = existing.rows[0].id_sessao ? Number(existing.rows[0].id_sessao) : null;
-  } else {
-    const uRes = await query('SELECT nome FROM usuario WHERE id_usuario = $1', [idUsuario]);
-    const userName = uRes.rows[0]?.nome || 'Cliente';
-    const agRes = await query(
+export async function deleteUserSession(idUsuario: number, idSessao: number) {
+  const { idAgente } = await ensureSessionForUser(idUsuario);
+  await query(`DELETE FROM ia_sessao WHERE id_sessao = $1 AND id_agente = $2`, [idSessao, idAgente]);
+  await ensureSessionForUser(idUsuario);
+  return true;
+}
+
+export async function ensureSessionForUser(idUsuario: number, requestedSessionId?: number): Promise<{ idAgente: number; idSessao: number }> {
+  let agRes = await query(
+    `SELECT id_agente FROM ia_agente WHERE id_usuario = $1 AND ativo = true ORDER BY id_agente ASC LIMIT 1`,
+    [idUsuario]
+  );
+  let idAgente: number;
+  if (agRes.rows.length === 0) {
+    const ins = await query(
       `INSERT INTO ia_agente (id_usuario, id_modelo, tipo, versao_prompt, configuracao, ativo)
        VALUES ($1, 1, 'geral', 2, '{"tom": "consultivo_estrategico", "escopo": "completo"}'::jsonb, true)
        RETURNING id_agente`,
       [idUsuario]
     );
+    idAgente = Number(ins.rows[0].id_agente);
+  } else {
     idAgente = Number(agRes.rows[0].id_agente);
-    const sRes = await query(
-      `INSERT INTO ia_sessao (id_agente, canal, resumo) VALUES ($1, 'web', 'Sessão FinAI') RETURNING id_sessao`,
-      [idAgente]
-    );
-    idSessao = Number(sRes.rows[0].id_sessao);
-    await query(
-      `INSERT INTO ia_mensagem (id_sessao, id_modelo, sequencia, papel, conteudo, tokens_entrada, tokens_saida, latencia_ms)
-       VALUES ($1, 1, 1, 'agente', $2, 0, 40, 100)`,
-      [
-        idSessao,
-        `Olá, ${userName}! Sou seu Gerente Financeiro FinAI com acesso completo ao sistema. Posso registrar entradas e saídas, gerenciar metas e contas, auditar orçamentos e gerar insights com base nos seus objetivos.`,
-      ]
-    );
   }
 
-  if (!idSessao) {
-    const sRes = await query(
-      `INSERT INTO ia_sessao (id_agente, canal, resumo) VALUES ($1, 'web', 'Sessão FinAI') RETURNING id_sessao`,
-      [idAgente]
+  if (requestedSessionId) {
+    const sCheck = await query(
+      `SELECT id_sessao FROM ia_sessao WHERE id_sessao = $1 AND id_agente = $2`,
+      [requestedSessionId, idAgente]
     );
-    idSessao = Number(sRes.rows[0].id_sessao);
+    if (sCheck.rows.length > 0) {
+      return { idAgente, idSessao: Number(sCheck.rows[0].id_sessao) };
+    }
   }
 
+  const sRes = await query(
+    `SELECT id_sessao FROM ia_sessao WHERE id_agente = $1 ORDER BY iniciada_em DESC LIMIT 1`,
+    [idAgente]
+  );
+  if (sRes.rows.length > 0) {
+    return { idAgente, idSessao: Number(sRes.rows[0].id_sessao) };
+  }
+
+  const uRes = await query('SELECT nome FROM usuario WHERE id_usuario = $1', [idUsuario]);
+  const userName = uRes.rows[0]?.nome || 'Cliente';
+  const newSess = await query(
+    `INSERT INTO ia_sessao (id_agente, canal, resumo) VALUES ($1, 'web', 'Primeira Conversa') RETURNING id_sessao`,
+    [idAgente]
+  );
+  const idSessao = Number(newSess.rows[0].id_sessao);
+  await query(
+    `INSERT INTO ia_mensagem (id_sessao, id_modelo, sequencia, papel, conteudo, tokens_entrada, tokens_saida, latencia_ms)
+     VALUES ($1, 1, 1, 'agente', $2, 0, 40, 100)`,
+    [
+      idSessao,
+      `Olá, ${userName}! Sou seu Gerente Financeiro FinAI. Como posso te ajudar com seus lançamentos, metas ou planejamento financeiro hoje?`,
+    ]
+  );
   return { idAgente, idSessao };
 }
 
-export async function getChatHistory(idUsuario: number): Promise<ChatMessageDTO[]> {
-  const { idSessao } = await ensureSessionForUser(idUsuario);
+export async function getChatHistory(idUsuario: number, requestedSessionId?: number): Promise<ChatMessageDTO[]> {
+  const { idSessao } = await ensureSessionForUser(idUsuario, requestedSessionId);
 
   const msgRes = await query(
     `SELECT * FROM ia_mensagem WHERE id_sessao = $1 ORDER BY sequencia ASC, id_mensagem ASC`,
@@ -392,7 +463,7 @@ async function runTool(
         },
         interactiveCard: {
           type: 'chart_summary' as const,
-          title: 'Panorama Financeiro (PostgreSQL)',
+          title: 'Panorama Financeiro',
           subtitle: `${contas.length} contas ativas · ${metas.length} metas · Perfil ${perfil?.PERFIL || 'moderado'}`,
           amount: ctx.metrics.consolidated.saldoLiquido,
           category: 'Fluxo de Caixa',
@@ -412,7 +483,7 @@ async function runTool(
       dataMutated: false,
       result: {
         durationMs: Date.now() - start,
-        summary: `${txs.length} transações consultadas no PostgreSQL`,
+        summary: `${txs.length} transações consultadas`,
         payload: txs.map((t) => ({
           id: t.id_renda,
           tipo: t.tipo === 'E' ? 'Entrada' : 'Saída',
@@ -458,7 +529,7 @@ async function runTool(
       dataMutated: true,
       result: {
         durationMs: Date.now() - start,
-        summary: `${tipo === 'receita' ? 'Entrada' : 'Saída'} de ${formatBRL(valor)} gravada no PostgreSQL (#${created.id_renda})`,
+        summary: `${tipo === 'receita' ? 'Entrada' : 'Saída'} de ${formatBRL(valor)} registrada com sucesso`,
         payload: created,
         interactiveCard: {
           type: 'transaction' as const,
@@ -466,7 +537,7 @@ async function runTool(
           subtitle: `${created.contaNome} · ${created.DATA_TRANSACAO}`,
           amount: created.tipo === 'E' ? created.Valor : -created.Valor,
           category: created.categoriaNome,
-          badge: tipo === 'receita' ? 'Entrada Salva no PostgreSQL' : 'Saída Salva no PostgreSQL',
+          badge: tipo === 'receita' ? 'Entrada Confirmada' : 'Saída Confirmada',
         },
       },
     };
@@ -500,7 +571,7 @@ async function runTool(
       result: {
         durationMs: Date.now() - start,
         summary: deleted
-          ? `Transação #${deleted.id_renda} (${deleted.DESCRICAO}) excluída e saldo estornado`
+          ? `Transação #${deleted.id_renda} (${deleted.DESCRICAO}) excluída com sucesso`
           : 'Transação não encontrada',
         payload: deleted || { deleted: false },
       },
@@ -532,12 +603,12 @@ async function runTool(
       dataMutated: true,
       result: {
         durationMs: Date.now() - start,
-        summary: `Meta "${meta.TITULO}" (${formatBRL(meta.VALOR_ALVO)}) criada no PostgreSQL`,
+        summary: `Meta "${meta.TITULO}" (${formatBRL(meta.VALOR_ALVO)}) criada com sucesso`,
         payload: meta,
         interactiveCard: {
           type: 'goal' as const,
           title: meta.TITULO,
-          subtitle: meta.DATA_ALVO ? `Alvo até ${meta.DATA_ALVO}` : 'Objetivo ativo no PostgreSQL',
+          subtitle: meta.DATA_ALVO ? `Alvo até ${meta.DATA_ALVO}` : 'Meta Ativa',
           amount: meta.VALOR_ATUAL,
           category: `Alvo: ${formatBRL(meta.VALOR_ALVO)}`,
           badge: `${Math.round((meta.VALOR_ATUAL / Math.max(1, meta.VALOR_ALVO)) * 100)}% concluído`,
@@ -937,7 +1008,7 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
     executed.push({ toolName: 'excluir_conta_financeira', args: { nomeBusca: cleanedName }, result: out.result });
     dataMutated = out.dataMutated;
     const reply = out.dataMutated
-      ? `Pronto! Excluí a conta **${out.result.payload.NOME}** do banco PostgreSQL.`
+      ? `Pronto! Excluí a conta **${out.result.payload.NOME}** com sucesso.`
       : `Não encontrei uma conta ativa com o nome "${cleanedName || userText}". Você também pode excluir diretamente clicando na lixeira em **Minhas Contas e Cartões** no Dashboard.`;
     return { reply, executed, dataMutated };
   }
@@ -964,7 +1035,7 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
     executed.push({ toolName: 'criar_conta_financeira', args: { nome, tipo, saldoInicial }, result: out.result });
     dataMutated = out.dataMutated;
     return {
-      reply: `Conta **${out.result.payload.NOME}** (${tipo}) criada no PostgreSQL com saldo inicial de **${formatBRL(saldoInicial)}**.`,
+      reply: `Conta **${out.result.payload.NOME}** (${tipo}) criada com sucesso com saldo inicial de **${formatBRL(saldoInicial)}**.`,
       executed,
       dataMutated,
     };
@@ -980,7 +1051,7 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
     executed.push({ toolName: 'excluir_transacao', args: { descricaoBusca: busca }, result: out.result });
     dataMutated = out.dataMutated;
     const reply = out.dataMutated
-      ? `Excluí a transação **${out.result.payload.DESCRICAO}** (${formatBRL(out.result.payload.Valor)}) e estornei o saldo da conta no PostgreSQL.`
+      ? `Excluí a transação **${out.result.payload.DESCRICAO}** (${formatBRL(out.result.payload.Valor)}) e atualizei o saldo da conta.`
       : 'Não encontrei uma transação ativa correspondente para excluir.';
     return { reply, executed, dataMutated };
   }
@@ -998,7 +1069,7 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
       dataMutated = out.dataMutated;
       return {
         reply: out.dataMutated
-          ? `Meta **${out.result.payload.TITULO}** removida do banco de dados.`
+          ? `Meta **${out.result.payload.TITULO}** removida com sucesso.`
           : `Não localizei uma meta ativa correspondente a "${tituloBusca}".`,
         executed,
         dataMutated,
@@ -1077,7 +1148,7 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
 
       return {
         reply:
-          `${alreadyExists ? `Analisei sua meta **${titulo}**` : `Criei a meta **${titulo}** (**${formatBRL(amount)}**) no PostgreSQL`}!\n\n` +
+          `${alreadyExists ? `Analisei sua meta **${titulo}**` : `Criei a meta **${titulo}** (**${formatBRL(amount)}**)`}!\n\n` +
           `${mensalStr} ${saldoNote}`,
         executed,
         dataMutated,
@@ -1185,7 +1256,7 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
     );
     const reply =
       rows.length > 0
-        ? `Aqui está a auditoria dos seus **orçamentos mensais** no PostgreSQL:\n\n${lines.join('\n')}`
+        ? `Aqui está o panorama dos seus **orçamentos mensais**:\n\n${lines.join('\n')}`
         : 'Você ainda não possui orçamentos mensais cadastrados. Use suas metas e limites para acompanhar suas categorias!';
     return { reply, executed, dataMutated };
   }
@@ -1213,7 +1284,7 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
       (t) => `- **${t.descricao}** (${t.categoria} · ${t.conta}) — ${t.tipo === 'Entrada' ? '+' : '-'}${formatBRL(t.valor)} em ${t.data}`
     );
     return {
-      reply: `Consultei suas **${list.length} transações mais recentes** no PostgreSQL:\n\n${lines.join('\n')}`,
+      reply: `Consultei suas **${list.length} transações mais recentes**:\n\n${lines.join('\n')}`,
       executed,
       dataMutated,
     };
@@ -1234,36 +1305,88 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
   };
 }
 
-function buildSystemContextPrompt(ctxData: Awaited<ReturnType<typeof generateContextualInsightsData>>): string {
+function buildConversationalSystemPrompt(ctxData: Awaited<ReturnType<typeof generateContextualInsightsData>>): string {
+  const c = ctxData.consolidated;
   const metasResumo =
     ctxData.metasAnalise.length > 0
       ? ctxData.metasAnalise
-          .map((m) => `"${m.titulo}" (${formatBRL(m.valorAtual)}/${formatBRL(m.valorAlvo)}, falta ${formatBRL(m.restante)})`)
-          .join('; ')
-      : 'Nenhuma meta ativa';
+          .map(
+            (m) =>
+              `• Meta "${m.titulo}": Acumulado ${formatBRL(m.valorAtual)} de ${formatBRL(m.valorAlvo)} (${m.percentual}% concluído). Faltam ${formatBRL(m.restante)}. ` +
+              (m.cobertoPorSaldoLivre
+                ? 'O saldo livre atual já cobre o valor restante!'
+                : `Com aporte estimado de ${formatBRL(ctxData.capacidadeAporteBase)}/mês, faltam cerca de ${m.mesesEstimados} meses.`)
+          )
+          .join('\n')
+      : 'Nenhuma meta cadastrada no momento.';
+
   const contasResumo =
     ctxData.contas.length > 0
-      ? ctxData.contas.map((c) => `${c.nome} (${c.tipo}: ${formatBRL(c.saldo)})`).join('; ')
-      : 'Nenhuma conta';
+      ? ctxData.contas.map((ct) => `• ${ct.nome} (${ct.tipo}): saldo ${formatBRL(ct.saldo)}`).join('\n')
+      : 'Nenhuma conta cadastrada.';
+
+  const topGastos =
+    ctxData.topExpenses.length > 0
+      ? ctxData.topExpenses.map((t) => `• ${t.name}: ${formatBRL(t.value)}`).join('\n')
+      : 'Nenhum gasto recente registrado.';
 
   return (
-    `Você é o Gerente Financeiro FinAI (português BR). Você tem acesso completo de leitura e escrita a todo o sistema via ferramentas SQL.\n` +
-    `Contexto em tempo real do usuário (${ctxData.nome}):\n` +
-    `- Perfil de investidor: ${ctxData.perfilInvestidor} | Renda estimada: ${formatBRL(ctxData.rendaEstimada)}\n` +
-    `- Saldo livre em contas: ${formatBRL(ctxData.consolidated.saldoLivre)} | Ganhos: ${formatBRL(ctxData.consolidated.totalGanhos)} | Gastos: ${formatBRL(ctxData.consolidated.totalGastos)}\n` +
-    `- Contas: ${contasResumo}\n` +
-    `- Objetivos/Metas: ${metasResumo}\n` +
-    `Regras: Sempre execute as ferramentas apropriadas para registrar entradas/saídas, criar/atualizar/excluir metas, gerenciar contas ou gerar insights baseados nesses objetivos e dados reais.`
+    `Você é o Gerente Financeiro FinAI, um especialista consultivo, empático, altamente qualificado e humano.\n` +
+    `Você está conversando diretamente com seu cliente ${ctxData.nome}.\n\n` +
+    `DADOS FINANCEIROS EM TEMPO REAL DE ${ctxData.nome.toUpperCase()}:\n` +
+    `- Perfil de investidor: ${ctxData.perfilInvestidor} (Renda mensal estimada: ${formatBRL(ctxData.rendaEstimada)})\n` +
+    `- Saldo livre / disponível em contas: ${formatBRL(c.saldoLivre)}\n` +
+    `- Entradas totais: ${formatBRL(c.totalGanhos)} | Saídas totais: ${formatBRL(c.totalGastos)} | Saldo líquido: ${formatBRL(c.saldoLiquido)}\n` +
+    `- Capacidade de poupança sugerida: ${formatBRL(ctxData.capacidadeAporteBase)}/mês\n` +
+    `- Contas bancárias:\n${contasResumo}\n` +
+    `- Metas financeiras e objetivos:\n${metasResumo}\n` +
+    `- Maiores despesas:\n${topGastos}\n` +
+    `- Recomendação para perfil ${ctxData.perfilInvestidor}: ${ctxData.recomendacaoPerfil}\n\n` +
+    `DIRETRIZES FUNDAMENTAIS:\n` +
+    `1. Converse de forma acolhedora, humana e consultiva, como um verdadeiro assessor de finanças que conhece o cliente de perto.\n` +
+    `2. NUNCA responda em formato de relatório frio ou despejo de tópicos estáticos (evite fórmulas engessadas como "Insights Estratégicos para..."). Fale diretamente com ${ctxData.nome}.\n` +
+    `3. Quando o usuário fizer uma pergunta (ex: "quanto falta para atingir minha meta?"), responda de forma direta e calorosa, apresentando os valores reais da meta dele, quanto já tem guardado, quanto falta em reais e em percentual, calculando o tempo restante ou valor faltante e dando um conselho prático ou encorajador.\n` +
+    `4. NUNCA mencione termos técnicos, como "PostgreSQL", "banco de dados", "SQL", "tabelas", "entidades" ou desenvolvimento. A experiência deve ser 100% de um assistente financeiro premium.\n` +
+    `5. Seja claro, conciso, amigável e use formatação Markdown elegante (negrito em valores, listas quando útil).`
   );
+}
+
+function generateConversationalFallback(
+  content: string,
+  ctxData: Awaited<ReturnType<typeof generateContextualInsightsData>>
+): string {
+  const lower = content.toLowerCase();
+  const c = ctxData.consolidated;
+
+  if (/(meta|objetivo|quanto falta|falta|casa|carro|viagem)/.test(lower)) {
+    if (ctxData.metasAnalise.length === 0) {
+      return `Olá, ${ctxData.nome}! Você ainda não possui metas cadastradas. Que tal definirmos uma? Basta me dizer qual é o seu objetivo e o valor desejado (por exemplo: "Criar meta de R$ 10.000 para reserva") que eu organizo tudo para você!`;
+    }
+    const m = ctxData.metasAnalise[0];
+    const mesesTexto = m.cobertoPorSaldoLivre
+      ? `Uma ótima notícia: o seu saldo livre atual (${formatBRL(c.saldoLivre)}) já é suficiente para cobrir o restante desta meta imediatamente!`
+      : `Mantendo um aporte mensal de cerca de ${formatBRL(ctxData.capacidadeAporteBase)}, estimamos que você alcance o objetivo em aproximadamente ${m.mesesEstimados} meses.`;
+
+    return `${ctxData.nome}, analisando a sua meta **"${m.titulo}"**, você já guardou **${formatBRL(m.valorAtual)}** do total de **${formatBRL(m.valorAlvo)}** (você já concluiu **${m.percentual}%** da jornada!).\n\n` +
+      `Ainda faltam **${formatBRL(m.restante)}** para você atingir esse objetivo.\n\n` +
+      `${mesesTexto}\n\n` +
+      `Seu saldo disponível hoje em contas é de **${formatBRL(c.saldoLivre)}**. Se quiser, posso te sugerir estratégias de corte em gastos ou otimização de aportes para acelerar esse prazo!`;
+  }
+
+  return `Olá, ${ctxData.nome}! Analisei seu panorama financeiro atual: seu saldo disponível em contas é de **${formatBRL(c.saldoLivre)}**, com um saldo líquido de **${formatBRL(c.saldoLiquido)}** no período.\n\n` +
+    (ctxData.metasAnalise.length > 0
+      ? `Na sua meta principal (**${ctxData.metasAnalise[0].titulo}**), você já concluiu **${ctxData.metasAnalise[0].percentual}%** (faltando ${formatBRL(ctxData.metasAnalise[0].restante)}).\n\n`
+      : '') +
+    `Como posso te ajudar hoje? Posso registrar despesas e receitas, recalcular metas ou te orientar no planejamento financeiro!`;
 }
 
 export async function processUserChatMessage(
   idUsuario: number,
   content: string,
-  options?: { isAudio?: boolean; audioDurationSeconds?: number }
+  options?: { isAudio?: boolean; audioDurationSeconds?: number; sessionId?: number }
 ) {
   const startTime = Date.now();
-  const { idSessao } = await ensureSessionForUser(idUsuario);
+  const { idSessao } = await ensureSessionForUser(idUsuario, options?.sessionId);
 
   const seqRes = await query('SELECT COALESCE(MAX(sequencia), 0) AS max_seq FROM ia_mensagem WHERE id_sessao = $1', [
     idSessao,
@@ -1278,60 +1401,167 @@ export async function processUserChatMessage(
   );
   const userMsgRow = userMsgIns.rows[0];
 
-  let replyText = '';
-  let executed: Array<{ toolName: string; args: any; result: any }> = [];
-  let dataMutated = false;
-
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (apiKey) {
-    try {
-      const ctxData = await generateContextualInsightsData(idUsuario);
-      const ai = new GoogleGenAI({ apiKey });
-      const first = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `${buildSystemContextPrompt(ctxData)}\n\nMensagem do usuário: ${content}`,
-        config: {
-          tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-        },
-      });
-
-      const fnCalls = first.functionCalls || [];
-      if (fnCalls.length > 0) {
-        const toolResponses: any[] = [];
-        for (const call of fnCalls) {
-          const out = await runTool(idUsuario, String(call.name), (call.args as any) || {});
-          executed.push({ toolName: String(call.name), args: call.args || {}, result: out.result });
-          if (out.dataMutated) dataMutated = true;
-          toolResponses.push({ name: call.name, response: out.result.payload });
-        }
-
-        const followUp = await ai.models.generateContent({
-          model: 'gemini-2.5-flash',
-          contents: [
-            { role: 'user', parts: [{ text: `${buildSystemContextPrompt(ctxData)}\n\nMensagem: ${content}` }] },
-            { role: 'model', parts: fnCalls.map((fc) => ({ functionCall: fc })) },
-            {
-              role: 'user',
-              parts: toolResponses.map((tr) => ({
-                functionResponse: { name: tr.name, response: { result: tr.response } },
-              })),
-            },
-          ],
-        });
-        replyText = followUp.text || '';
-      } else {
-        replyText = first.text || '';
-      }
-    } catch (geminiErr) {
-      console.warn('Gemini fallback triggered:', geminiErr);
+  // Auto-update session title if it's default
+  try {
+    const curSess = await query('SELECT resumo FROM ia_sessao WHERE id_sessao = $1', [idSessao]);
+    const currentTitle = curSess.rows[0]?.resumo || '';
+    if (
+      !currentTitle ||
+      currentTitle === 'Nova Conversa' ||
+      currentTitle === 'Primeira Conversa' ||
+      currentTitle === 'Sessão FinAI'
+    ) {
+      const rawTopic = content
+        .replace(/^(por favor|oi|ol[áa]|finai|gerente|e[ií])[\s,]*/gi, '')
+        .trim()
+        .slice(0, 32);
+      const newTitle = rawTopic ? rawTopic.charAt(0).toUpperCase() + rawTopic.slice(1) : 'Conversa Financeira';
+      await query('UPDATE ia_sessao SET resumo = $1 WHERE id_sessao = $2', [newTitle, idSessao]);
     }
+  } catch (err) {
+    console.warn('Failed to update session title:', err);
   }
 
-  if (!replyText) {
-    const det = await runDeterministicAgent(idUsuario, content);
-    replyText = det.reply;
-    executed = det.executed;
-    dataMutated = det.dataMutated;
+  let replyText = '';
+  let interactiveCard: ChatMessageDTO['interactiveCard'];
+  const toolInvocations: ToolRecord[] = [];
+  let dataMutated = false;
+
+  // RULE: Se for registro de transação (entrada/saída), utiliza a ferramenta do back end. Se não, joga para o modelo responder.
+  const amount = parseAmountFromText(content);
+  const lower = content.toLowerCase();
+  const isReceita = /(entrada|recebi|sal[áa]rio|freela|freelance|ganhei|entrou|receita|renda|b[ôo]nus|bonus|reembols|depositaram|pix recebido)/.test(lower);
+  const isDespesa = /(sa[íi]da|gastei|paguei|comprei|despesa|gasto|d[ée]bito|fatura|boleto|almo[çc]|jantar|caf[ée]|padaria|mercado|uber|99|farm[áa]cia|conta de)/.test(lower);
+  const hasRegisterVerb = /(registr|lanc|lan[çc]|adicion|inser|anot|coloc|cadastr)/.test(lower);
+  const isSimulationOrQuery = /(simul|rendendo|selic|cdi|juros|ao ano|quanto|saldo|extrato|meta|meta de)/.test(lower);
+
+  const isTransactionRegistration = amount !== null && !isSimulationOrQuery && (isReceita || isDespesa || hasRegisterVerb);
+
+  if (isTransactionRegistration) {
+    // 1. FAST PATH: Transaction Registration via backend tool
+    let tipo: 'receita' | 'despesa';
+    if (/(sa[íi]da|despesa|gastei|paguei|comprei)/.test(lower) && !/(entrada|receita|ganhei|recebi)/.test(lower)) {
+      tipo = 'despesa';
+    } else if (/(entrada|receita|ganhei|recebi|sal[áa]rio)/.test(lower) && !/(sa[íi]da|despesa|gastei|paguei)/.test(lower)) {
+      tipo = 'receita';
+    } else if (/(sa[íi]da|despesa)/.test(lower)) {
+      tipo = 'despesa';
+    } else if (/(entrada|receita)/.test(lower)) {
+      tipo = 'receita';
+    } else {
+      tipo = isReceita ? 'receita' : 'despesa';
+    }
+
+    const targetAcc = await resolveAccountForUser(idUsuario, content);
+    const descricao = extractCleanDescription(content, tipo, targetAcc?.NOME);
+
+    const args = {
+      tipo,
+      valor: amount,
+      descricao,
+      contaNome: targetAcc?.NOME,
+      idConta: targetAcc?.ID_CONTA,
+      formaPagamento: lower.includes('crédito') || lower.includes('credito') ? 'credito' : lower.includes('débito') || lower.includes('debito') ? 'debito' : 'pix',
+    };
+
+    const out = await runTool(idUsuario, 'criar_transacao_manual', args);
+    dataMutated = out.dataMutated;
+    const created = out.result.payload;
+
+    const metricsOut = await runTool(idUsuario, 'consultar_metricas_consolidadas', {});
+    const m = metricsOut.result.payload.consolidated;
+
+    const statusBadge = tipo === 'receita' ? 'Entrada Confirmada' : 'Saída Confirmada';
+
+    replyText =
+      `Registrei sua **${tipo === 'receita' ? 'entrada' : 'saída'}** de **${formatBRL(amount)}** ("${created.DESCRICAO}") na conta **${created.contaNome}** (${created.categoriaNome}).\n\n` +
+      `Panorama atualizado:\n` +
+      `- **Entradas:** ${formatBRL(m.totalGanhos)}\n` +
+      `- **Saídas:** ${formatBRL(m.totalGastos)}\n` +
+      `- **Saldo Disponível:** ${formatBRL(m.saldoLivre)}`;
+
+    interactiveCard = {
+      type: 'transaction',
+      title: created.DESCRICAO || 'Lançamento Registrado',
+      subtitle: `${created.contaNome} · ${created.DATA_TRANSACAO}`,
+      amount: created.tipo === 'E' ? created.Valor : -created.Valor,
+      category: created.categoriaNome,
+      badge: statusBadge,
+    };
+
+    toolInvocations.push({
+      toolName: 'criar_transacao_manual',
+      status: 'success',
+      resultSummary: `${statusBadge}: ${formatBRL(amount)} ("${created.DESCRICAO}")`,
+      data: created,
+    });
+  } else {
+    // 2. CONVERSATIONAL PATH: Call LLM with full real-time user context and conversation history
+    const ctxData = await generateContextualInsightsData(idUsuario);
+    const apiKey = (process.env.GEMINI_API_KEY || 'AIzaSyD3jlNPsNrwVpZZc-WQZnj4Qc_zcZLB0qo').trim();
+
+    // Check if goal simulation card is helpful
+    if (/(meta|objetivo|casa|carro|viagem|quanto falta)/.test(lower) && ctxData.metasAnalise.length > 0) {
+      const topMeta = ctxData.metasAnalise[0];
+      interactiveCard = {
+        type: 'goal',
+        title: topMeta.titulo,
+        subtitle: `Alvo: ${formatBRL(topMeta.valorAlvo)} · Acumulado: ${formatBRL(topMeta.valorAtual)}`,
+        amount: topMeta.valorAtual,
+        category: 'Progresso da Meta',
+        badge: `${topMeta.percentual}% concluído`,
+      };
+    }
+
+    if (apiKey) {
+      try {
+        const pastMessagesRes = await query(
+          `SELECT papel, conteudo FROM ia_mensagem WHERE id_sessao = $1 AND id_mensagem < $2 ORDER BY sequencia ASC LIMIT 6`,
+          [idSessao, userMsgRow.id_mensagem]
+        );
+        const conversationHistory = pastMessagesRes.rows
+          .map((r) => `${r.papel === 'usuario' ? 'Usuário' : 'Gerente'}: ${r.conteudo}`)
+          .join('\n');
+
+        const systemPrompt = buildConversationalSystemPrompt(ctxData);
+        const promptWithHistory =
+          `${systemPrompt}\n\n` +
+          (conversationHistory ? `HISTÓRICO DA CONVERSA RECENTE:\n${conversationHistory}\n\n` : '') +
+          `Mensagem atual do usuário: "${content}"\n\nResponda agora diretamente a ${ctxData.nome}:`;
+
+        const ai = new GoogleGenAI({ apiKey });
+        const fetchWithTimeout = async (model: string) => {
+          return Promise.race([
+            ai.models.generateContent({
+              model,
+              contents: promptWithHistory,
+            }),
+            new Promise<null>((_, reject) =>
+              setTimeout(() => reject(new Error('Timeout de resposta do modelo')), 4000)
+            ),
+          ]);
+        };
+
+        for (const modelName of ['gemini-3.5-flash-lite', 'gemini-3.5-flash']) {
+          try {
+            const genRes = (await fetchWithTimeout(modelName)) as any;
+            if (genRes?.text) {
+              replyText = genRes.text.trim();
+              break;
+            }
+          } catch (geminiErr: any) {
+            console.warn(`Gemini model ${modelName} attempt:`, geminiErr.message?.slice(0, 100));
+          }
+        }
+      } catch (err) {
+        console.warn('Gemini chat error:', err);
+      }
+    }
+
+    // Warm, consultative fallback if model offline
+    if (!replyText) {
+      replyText = generateConversationalFallback(content, ctxData);
+    }
   }
 
   const latencyMs = Math.max(10, Date.now() - startTime);
@@ -1345,32 +1575,28 @@ export async function processUserChatMessage(
   );
   const agentMsgRow = agentMsgIns.rows[0];
 
-  let interactiveCard: ChatMessageDTO['interactiveCard'];
-  const toolInvocations: ToolRecord[] = [];
-
-  for (const item of executed) {
-    await query(
-      `INSERT INTO ia_chamada_ferramenta (id_mensagem, ferramenta, argumentos, resultado, status, duracao_ms)
-       VALUES ($1, $2, $3::jsonb, $4::jsonb, 'sucesso'::status_chamada, $5)`,
-      [
-        agentMsgRow.id_mensagem,
-        item.toolName,
-        JSON.stringify(item.args || {}),
-        JSON.stringify(item.result || {}),
-        Math.max(1, Number(item.result?.durationMs || 5)),
-      ]
-    );
-
-    if (!interactiveCard && item.result?.interactiveCard) {
-      interactiveCard = item.result.interactiveCard;
+  if (toolInvocations.length > 0) {
+    for (const tool of toolInvocations) {
+      try {
+        await query(
+          `INSERT INTO ia_chamada_ferramenta (id_mensagem, ferramenta, argumentos, resultado, status, duracao_ms)
+           VALUES ($1, $2, $3, $4, 'sucesso', $5)`,
+          [
+            agentMsgRow.id_mensagem,
+            tool.toolName,
+            JSON.stringify(tool.data ? { idUsuario, valor: amount } : {}),
+            JSON.stringify({
+              summary: tool.resultSummary,
+              payload: tool.data,
+              interactiveCard,
+            }),
+            latencyMs,
+          ]
+        );
+      } catch (callErr) {
+        console.warn('Failed to persist ia_chamada_ferramenta:', callErr);
+      }
     }
-
-    toolInvocations.push({
-      toolName: item.toolName,
-      status: 'success',
-      resultSummary: item.result?.summary,
-      data: item.result?.payload,
-    });
   }
 
   const userMessage: ChatMessageDTO = {

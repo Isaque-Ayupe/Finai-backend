@@ -104,6 +104,13 @@ export function toLocalEntity(row: any) {
 }
 
 export function toContaEntity(row: any) {
+  const temCartaoCredito = Boolean(
+    row.tem_cartao_credito ?? row.temCartaoCredito ?? row.TEM_CARTAO_CREDITO ?? false
+  );
+  const temCartaoDebito = Boolean(
+    row.tem_cartao_debito ?? row.temCartaoDebito ?? row.TEM_CARTAO_DEBITO ?? true
+  );
+
   return {
     ID_CONTA: Number(row.id_conta),
     ID_PESSOA: Number(row.id_usuario),
@@ -118,6 +125,12 @@ export function toContaEntity(row: any) {
     COR: row.cor ? String(row.cor).trim() : '#03bb85',
     ATIVA: Boolean(row.ativa),
     CRIADO_EM: toIsoDateTime(row.criado_em),
+    temCartaoCredito,
+    temCartaoDebito,
+    TEM_CARTAO_CREDITO: temCartaoCredito,
+    TEM_CARTAO_DEBITO: temCartaoDebito,
+    tem_cartao_credito: temCartaoCredito,
+    tem_cartao_debito: temCartaoDebito,
   };
 }
 
@@ -220,5 +233,71 @@ export function toNotificacaoEntity(row: any) {
     MENSAGEM: String(row.mensagem),
     LIDA: Boolean(row.lida_em),
     CRIADO_EM: toIsoDateTime(row.criado_em),
+  };
+}
+
+export function toRecorrenciaEntity(row: any) {
+  return {
+    ID_RECORRENCIA: Number(row.id_recorrencia),
+    ID_PESSOA: Number(row.id_usuario),
+    ID_CONTA: Number(row.id_conta),
+    ID_CATEGORIA: row.id_categoria != null ? Number(row.id_categoria) : null,
+    TIPO: row.tipo,
+    DESCRICAO: row.descricao || null,
+    VALOR: Number(row.valor),
+    MOEDA: String(row.moeda || 'BRL').trim(),
+    FREQUENCIA: row.frequencia,
+    INTERVALO: Number(row.intervalo || 1),
+    DIA_REFERENCIA: row.dia_referencia != null ? Number(row.dia_referencia) : null,
+    DATA_INICIO: toIsoDate(row.data_inicio),
+    DATA_FIM: row.data_fim ? toIsoDate(row.data_fim) : null,
+    PROXIMA_OCORRENCIA: row.proxima_ocorrencia ? toIsoDate(row.proxima_ocorrencia) : null,
+    ATIVA: Boolean(row.ativa),
+    CRIADO_EM: toIsoDateTime(row.criado_em),
+    contaNome: row.conta_nome || undefined,
+    categoriaNome: row.categoria_nome || undefined,
+  };
+}
+
+export function toParcelamentoEntity(row: any) {
+  return {
+    idParcelamento: Number(row.id_parcelamento),
+    ID_PARCELAMENTO: Number(row.id_parcelamento),
+    idUsuario: Number(row.id_usuario),
+    ID_PESSOA: Number(row.id_usuario),
+    idConta: Number(row.id_conta),
+    ID_CONTA: Number(row.id_conta),
+    descricao: row.descricao || null,
+    DESCRICAO: row.descricao || null,
+    valorTotal: Number(row.valor_total),
+    VALOR_TOTAL: Number(row.valor_total),
+    valorEntrada: Number(row.valor_entrada || 0),
+    VALOR_ENTRADA: Number(row.valor_entrada || 0),
+    valorParcela: Number(row.valor_parcela || 0),
+    VALOR_PARCELA: Number(row.valor_parcela || 0),
+    totalParcelas: Number(row.total_parcelas),
+    TOTAL_PARCELAS: Number(row.total_parcelas),
+    dataPrimeiraParcela: row.data_primeira_parcela ? toIsoDate(row.data_primeira_parcela) : null,
+    DATA_PRIMEIRA_PARCELA: row.data_primeira_parcela ? toIsoDate(row.data_primeira_parcela) : null,
+    ativa: Boolean(row.ativa),
+    criadoEm: toIsoDateTime(row.criado_em),
+    contaNome: row.conta_nome || undefined,
+    contaCor: row.conta_cor || undefined,
+    contaInstituicao: row.conta_instituicao || undefined,
+    contaTemCartaoCredito:
+      row.conta_tem_cartao_credito !== undefined ? Boolean(row.conta_tem_cartao_credito) : undefined,
+    conta: row.conta_nome
+      ? {
+          idConta: Number(row.id_conta),
+          nome: row.conta_nome,
+          cor: row.conta_cor || '#03bb85',
+          instituicao: row.conta_instituicao || null,
+          temCartaoCredito: Boolean(row.conta_tem_cartao_credito),
+        }
+      : undefined,
+    parcelasPagas: row.parcelas_pagas !== undefined ? Number(row.parcelas_pagas) : undefined,
+    parcelasRestantes: row.parcelas_restantes !== undefined ? Number(row.parcelas_restantes) : undefined,
+    valorPago: row.valor_pago !== undefined ? Number(row.valor_pago) : undefined,
+    proximaParcelaData: row.proxima_parcela_data ? toIsoDate(row.proxima_parcela_data) : null,
   };
 }
