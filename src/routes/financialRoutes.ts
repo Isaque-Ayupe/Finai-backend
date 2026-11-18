@@ -21,8 +21,10 @@ import {
   listOrcamentosWithSpent,
   listParcelamentos,
   listRecorrencias,
+  pagarParcelaRecord,
   updateContaRecord,
   updateParcelamentoRecord,
+  updateTransactionStatusRecord,
 } from '../services/financialService';
 
 const router = Router();
@@ -358,6 +360,40 @@ router.delete('/recorrencias/:id', async (req: Request, res: Response) => {
     return res.status(500).json({ success: false, message: 'Erro ao remover recorrência.' });
   }
 });
+
+async function handlePatchTransactionStatus(req: Request, res: Response) {
+  try {
+    const userId = extractUserId(req);
+    const idTransacao = Number(req.params.id);
+    if (!Number.isInteger(idTransacao) || idTransacao <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da transação inválido.' });
+    }
+
+    const rawStatus = req.body?.status ?? req.body?.STATUS;
+    if (!rawStatus || typeof rawStatus !== 'string') {
+      return res.status(400).json({ success: false, message: 'Status é obrigatório (pendente, confirmada ou cancelada).' });
+    }
+
+    const normalized = rawStatus.trim().toLowerCase();
+    const valid = ['pendente', 'confirmada', 'cancelada', 'p', 'c', 'x'];
+    if (!valid.includes(normalized)) {
+      return res.status(400).json({ success: false, message: 'Status inválido. Use pendente, confirmada ou cancelada.' });
+    }
+
+    const transacao = await updateTransactionStatusRecord(userId, idTransacao, normalized, 'usuario');
+    if (!transacao) {
+      return res.status(404).json({ success: false, message: 'Transação não encontrada.' });
+    }
+
+    return res.json({ success: true, transacao });
+  } catch (err: any) {
+    console.error('PATCH /api/transacoes/:id error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao atualizar status da transação.' });
+  }
+}
+
+router.patch('/transacoes/:id', handlePatchTransactionStatus);
+router.patch('/transacoes/:id/status', handlePatchTransactionStatus);
 
 router.delete('/transacoes/:id', async (req: Request, res: Response) => {
   try {
@@ -698,6 +734,26 @@ router.put('/parcelamentos/:id', async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, message: err?.message || 'Erro ao atualizar parcelamento.' });
   }
 });
+
+async function handlePagarParcela(req: Request, res: Response) {
+  try {
+    const userId = extractUserId(req);
+    const idParcelamento = Number(req.params.id);
+    if (!Number.isInteger(idParcelamento) || idParcelamento <= 0) {
+      return res.status(400).json({ success: false, message: 'ID do parcelamento inválido.' });
+    }
+    const rawTxId = req.body?.idTransacao ?? req.body?.id_transacao;
+    const idTransacao = rawTxId ? Number(rawTxId) : undefined;
+    const result = await pagarParcelaRecord(userId, idParcelamento, idTransacao, 'usuario');
+    return res.json(result);
+  } catch (err: any) {
+    console.error('POST /api/parcelamentos/:id/pagar error:', err);
+    return res.status(400).json({ success: false, message: err?.message || 'Erro ao registrar pagamento da parcela.' });
+  }
+}
+
+router.post('/parcelamentos/:id/pagar', handlePagarParcela);
+router.patch('/parcelamentos/:id/pagar', handlePagarParcela);
 
 router.delete('/parcelamentos/:id', async (req: Request, res: Response) => {
   try {

@@ -1,6 +1,8 @@
 export function formatCpf(rawCpf: string | null | undefined): string {
-  const digits = String(rawCpf || '').replace(/\D/g, '');
-  if (digits.length !== 11) return rawCpf || '000.000.000-00';
+  if (!rawCpf) return '';
+  const digits = String(rawCpf).replace(/\D/g, '');
+  if (!digits || /^0{11}$/.test(digits)) return '';
+  if (digits.length !== 11) return rawCpf;
   return digits.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, '$1.$2.$3-$4');
 }
 

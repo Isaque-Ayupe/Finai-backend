@@ -4,6 +4,7 @@ import { toIsoDateTime } from '../adapters/legacyMapper';
 import {
   createContaRecord,
   createMetaRecord,
+  createParcelamentoRecord,
   createTransactionRecord,
   deleteContaRecord,
   deleteMetaRecord,
@@ -15,6 +16,7 @@ import {
   listEnrichedTransactions,
   listMetas,
   listOrcamentosWithSpent,
+  listParcelamentos,
   updateMetaProgressRecord,
 } from './financialService';
 
@@ -803,6 +805,73 @@ async function runTool(
     };
   }
 
+  if (toolName === 'listar_parcelamentos') {
+    const parcelamentos = await listParcelamentos(idUsuario);
+    return {
+      dataMutated: false,
+      result: {
+        durationMs: Date.now() - start,
+        summary: `${parcelamentos.length} parcelamentos ativos encontrados`,
+        payload: parcelamentos.map((p) => ({
+          idParcelamento: p.idParcelamento,
+          descricao: p.descricao,
+          valorTotal: p.valorTotal,
+          valorEntrada: p.valorEntrada,
+          valorParcela: p.valorParcela,
+          totalParcelas: p.totalParcelas,
+          parcelasPagas: p.parcelasPagas,
+          parcelasRestantes: p.parcelasRestantes,
+          contaNome: p.contaNome,
+        })),
+      },
+    };
+  }
+
+  if (toolName === 'criar_parcelamento') {
+    const contas = await listContas(idUsuario);
+    let targetContaId = args.idConta ? Number(args.idConta) : undefined;
+    if (!targetContaId && args.contaNome) {
+      const q = String(args.contaNome).toLowerCase();
+      const match = contas.find(
+        (c) => c.NOME.toLowerCase().includes(q) || (c.INSTITUICAO || '').toLowerCase().includes(q)
+      );
+      targetContaId = match?.ID_CONTA;
+    }
+    if (!targetContaId && contas.length > 0) {
+      targetContaId = contas[0].ID_CONTA;
+    }
+    if (!targetContaId) {
+      throw new Error('Nenhuma conta ativa encontrada para vincular o parcelamento.');
+    }
+
+    const resParc = await createParcelamentoRecord(idUsuario, {
+      descricao: String(args.descricao || 'Compra Parcelada'),
+      valorTotal: Number(args.valorTotal || 0),
+      totalParcelas: Number(args.totalParcelas || 2),
+      valorEntrada: args.valorEntrada !== undefined ? Number(args.valorEntrada) : 0,
+      idConta: targetContaId,
+      dataPrimeiraParcela: args.dataPrimeiraParcela ? String(args.dataPrimeiraParcela) : undefined,
+      ator: 'agente',
+    });
+    const p = resParc.parcelamento;
+    return {
+      dataMutated: true,
+      result: {
+        durationMs: Date.now() - start,
+        summary: `Parcelamento "${p.descricao}" criado: ${p.totalParcelas}x de ${formatBRL(p.valorParcela)} (Total ${formatBRL(p.valorTotal)})`,
+        payload: p,
+        interactiveCard: {
+          type: 'transaction' as const,
+          title: `Parcelamento: ${p.descricao}`,
+          subtitle: `${p.totalParcelas}x de ${formatBRL(p.valorParcela)}${p.valorEntrada > 0 ? ` · Entrada ${formatBRL(p.valorEntrada)}` : ''}`,
+          amount: p.valorTotal,
+          category: 'Parcelamento',
+          badge: `${p.totalParcelas}x`,
+        },
+      },
+    };
+  }
+
   throw new Error(`Ferramenta desconhecida: ${toolName}`);
 }
 
@@ -930,6 +999,28 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
     description: 'Cruza perfil de investidor, renda estimada, contas, transações, orçamentos e metas para gerar recomendações estratégicas.',
     parameters: { type: Type.OBJECT, properties: {} },
   },
+  {
+    name: 'listar_parcelamentos',
+    description: 'Lista os parcelamentos ativos do usuário no PostgreSQL, com parcelas pagas, restantes e valor da parcela.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'criar_parcelamento',
+    description: 'Cria um novo parcelamento no PostgreSQL gerando as parcelas mensais pendentes (e entrada confirmada, se houver).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        descricao: { type: Type.STRING, description: 'Descrição da compra ou dívida parcelada' },
+        valorTotal: { type: Type.NUMBER, description: 'Valor total do parcelamento em BRL' },
+        totalParcelas: { type: Type.NUMBER, description: 'Quantidade de parcelas (mínimo 2)' },
+        valorEntrada: { type: Type.NUMBER, description: 'Valor opcional de entrada paga à vista' },
+        contaNome: { type: Type.STRING, description: 'Nome opcional da conta ou cartão' },
+        idConta: { type: Type.NUMBER, description: 'ID opcional da conta financeira' },
+        dataPrimeiraParcela: { type: Type.STRING, description: 'Data opcional da primeira parcela (YYYY-MM-DD)' },
+      },
+      required: ['descricao', 'valorTotal', 'totalParcelas'],
+    },
+  },
 ];
 
 function extractGoalTitle(text: string): string {
@@ -998,6 +1089,63 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
   const isAccountWord = /(conta|cart[aã]o|banco|poupan|carteira)/.test(lower);
   const isGoalWord = /(meta|objetivo|juntar|guardar|plano financeiro|reserva de emerg|quanto tempo)/.test(lower);
   const isTxWord = /(transa[çc]|lan[çc]amento|gasto|despesa|entrada|sa[íi]da|receita|[úu]ltim)/.test(lower);
+  const isParcelamentoWord = /(parcela|parcelamento|parcelad|\d+\s*x\b|\d+\s*vezes)/.test(lower);
+
+  // 0. Parcelamentos via chat (listar ou criar)
+  if (isParcelamentoWord && !isDeleteVerb) {
+    const instMatch = userText.match(/(\d+)\s*(?:x|vezes|parcelas?)\b/i);
+    const totalParcelas = instMatch ? parseInt(instMatch[1], 10) : 0;
+    const valorTotal = parseAmountFromText(userText);
+
+    if (valorTotal && valorTotal > 0 && totalParcelas >= 2) {
+      const entradaMatch = userText.match(/entrada\s+(?:de\s+)?(?:r\$\s*)?(\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?)/i);
+      const valorEntrada = entradaMatch ? normalizePtBrToken(entradaMatch[1]) : 0;
+      const descricao =
+        userText
+          .replace(/r\$\s*\d{1,3}(?:\.\d{3})*(?:,\d{1,2})?/gi, '')
+          .replace(/\b\d+\s*(?:x|vezes|parcelas?)\b/gi, '')
+          .replace(/entrada\s+(?:de\s+)?\d+(?:[.,]\d{1,2})?/gi, '')
+          .replace(/\b(cri[ae]r?|registr[ae]r?|lan[çc][ae]r?|adicion[ae]r?|um|uma|novo|parcelamento|compra|parcelad[ao]|no valor total de|valor total|de|em|sem entrada|com|reais)\b/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim() || 'Compra Parcelada';
+
+      const out = await runTool(idUsuario, 'criar_parcelamento', {
+        descricao: descricao.slice(0, 120),
+        valorTotal,
+        totalParcelas,
+        valorEntrada,
+      });
+      executed.push({
+        toolName: 'criar_parcelamento',
+        args: { descricao, valorTotal, totalParcelas, valorEntrada },
+        result: out.result,
+      });
+      dataMutated = out.dataMutated;
+      const p = out.result.payload;
+      return {
+        reply: `Parcelamento **${p.descricao}** registrado: **${p.totalParcelas}x de ${formatBRL(p.valorParcela)}** (Total ${formatBRL(p.valorTotal)}).`,
+        executed,
+        dataMutated,
+      };
+    }
+
+    if (/(list|mostr|ver|quais|consult|exib|meus)/.test(lower)) {
+      const out = await runTool(idUsuario, 'listar_parcelamentos', {});
+      executed.push({ toolName: 'listar_parcelamentos', args: {}, result: out.result });
+      const lista = out.result.payload || [];
+      const reply =
+        lista.length > 0
+          ? `Você possui **${lista.length}** parcelamento(s) ativo(s):\n` +
+            lista
+              .map(
+                (p: any) =>
+                  `- **${p.descricao}**: ${p.parcelasPagas}/${p.totalParcelas} pagas · ${formatBRL(p.valorParcela)}/mês (Total ${formatBRL(p.valorTotal)})`
+              )
+              .join('\n')
+          : 'Você não possui parcelamentos ativos no momento.';
+      return { reply, executed, dataMutated: false };
+    }
+  }
 
   // 1. Excluir conta via chat
   if (isDeleteVerb && isAccountWord && !isGoalWord && !isTxWord) {
@@ -1434,8 +1582,9 @@ export async function processUserChatMessage(
   const isDespesa = /(sa[íi]da|gastei|paguei|comprei|despesa|gasto|d[ée]bito|fatura|boleto|almo[çc]|jantar|caf[ée]|padaria|mercado|uber|99|farm[áa]cia|conta de)/.test(lower);
   const hasRegisterVerb = /(registr|lanc|lan[çc]|adicion|inser|anot|coloc|cadastr)/.test(lower);
   const isSimulationOrQuery = /(simul|rendendo|selic|cdi|juros|ao ano|quanto|saldo|extrato|meta|meta de)/.test(lower);
+  const isParcelamentoIntent = /(parcela|parcelamento|parcelad|\d+\s*x\b|\d+\s*vezes)/.test(lower);
 
-  const isTransactionRegistration = amount !== null && !isSimulationOrQuery && (isReceita || isDespesa || hasRegisterVerb);
+  const isTransactionRegistration = amount !== null && !isSimulationOrQuery && !isParcelamentoIntent && (isReceita || isDespesa || hasRegisterVerb);
 
   if (isTransactionRegistration) {
     // 1. FAST PATH: Transaction Registration via backend tool
@@ -1498,7 +1647,7 @@ export async function processUserChatMessage(
   } else {
     // 2. CONVERSATIONAL PATH: Call LLM with full real-time user context and conversation history
     const ctxData = await generateContextualInsightsData(idUsuario);
-    const apiKey = (process.env.GEMINI_API_KEY || 'AIzaSyD3jlNPsNrwVpZZc-WQZnj4Qc_zcZLB0qo').trim();
+    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
 
     // Check if goal simulation card is helpful
     if (/(meta|objetivo|casa|carro|viagem|quanto falta)/.test(lower) && ctxData.metasAnalise.length > 0) {
@@ -1530,27 +1679,79 @@ export async function processUserChatMessage(
           `Mensagem atual do usuário: "${content}"\n\nResponda agora diretamente a ${ctxData.nome}:`;
 
         const ai = new GoogleGenAI({ apiKey });
-        const fetchWithTimeout = async (model: string) => {
+        const callGeminiWithTimeout = async (model: string, contentsPayload: any) => {
           return Promise.race([
             ai.models.generateContent({
               model,
-              contents: promptWithHistory,
+              contents: contentsPayload,
+              config: {
+                tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+              },
             }),
-            new Promise<null>((_, reject) =>
-              setTimeout(() => reject(new Error('Timeout de resposta do modelo')), 4000)
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Timeout de resposta do modelo')), 20000)
             ),
           ]);
         };
 
-        for (const modelName of ['gemini-3.5-flash-lite', 'gemini-3.5-flash']) {
+        const callWithRetry = async (model: string, contentsPayload: any) => {
+          const maxAttempts = 3;
+          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+              return await callGeminiWithTimeout(model, contentsPayload);
+            } catch (err: any) {
+              const msg = String(err?.message || '');
+              const status = Number(err?.status || err?.code || 0);
+              const isTransient =
+                status === 429 ||
+                status === 503 ||
+                /\b(429|503|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded)\b/i.test(msg);
+              if (!isTransient || attempt === maxAttempts) {
+                throw err;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+            }
+          }
+          return null;
+        };
+
+        for (const modelName of ['gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-3-flash-preview', 'gemini-2.5-flash']) {
           try {
-            const genRes = (await fetchWithTimeout(modelName)) as any;
+            const genRes = (await callWithRetry(modelName, promptWithHistory)) as any;
+            if (genRes?.functionCalls && genRes.functionCalls.length > 0) {
+              const summaries: string[] = [];
+              for (const fc of genRes.functionCalls) {
+                try {
+                  const { result, dataMutated: toolMutated } = await runTool(idUsuario, fc.name, fc.args || {});
+                  if (toolMutated) dataMutated = true;
+                  toolInvocations.push({
+                    toolName: fc.name,
+                    status: 'success',
+                    resultSummary: result.summary,
+                    data: result.payload,
+                  });
+                  if (result.interactiveCard) {
+                    interactiveCard = result.interactiveCard;
+                  }
+                  summaries.push(result.summary);
+                } catch (toolErr: any) {
+                  toolInvocations.push({
+                    toolName: fc.name,
+                    status: 'error',
+                    resultSummary: toolErr?.message || 'Erro ao executar ferramenta',
+                  });
+                  summaries.push(toolErr?.message || 'Erro ao executar ferramenta');
+                }
+              }
+              replyText = genRes.text?.trim() || summaries.join('\n');
+              break;
+            }
             if (genRes?.text) {
               replyText = genRes.text.trim();
               break;
             }
           } catch (geminiErr: any) {
-            console.warn(`Gemini model ${modelName} attempt:`, geminiErr.message?.slice(0, 100));
+            console.warn(`Gemini model ${modelName} attempt:`, geminiErr.message?.slice(0, 120));
           }
         }
       } catch (err) {
@@ -1558,9 +1759,26 @@ export async function processUserChatMessage(
       }
     }
 
-    // Warm, consultative fallback if model offline
+    // Deterministic & warm consultative fallback if model offline
     if (!replyText) {
-      replyText = generateConversationalFallback(content, ctxData);
+      const det = await runDeterministicAgent(idUsuario, content);
+      if (det.executed.length > 0) {
+        replyText = det.reply;
+        if (det.dataMutated) dataMutated = true;
+        for (const item of det.executed) {
+          toolInvocations.push({
+            toolName: item.toolName,
+            status: 'success',
+            resultSummary: item.result?.summary,
+            data: item.result?.payload,
+          });
+          if (item.result?.interactiveCard) {
+            interactiveCard = item.result.interactiveCard;
+          }
+        }
+      } else {
+        replyText = generateConversationalFallback(content, ctxData);
+      }
     }
   }
 

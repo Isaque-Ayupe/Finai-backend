@@ -1,7 +1,26 @@
 import { Router, Request, Response } from 'express';
 import { CPF_ENCRYPTION_KEY, CPF_HMAC_KEY, query, withTransaction } from '../config/db';
-import { normalizeCepDigits, normalizeCpfDigits, toPessoaEntity } from '../adapters/legacyMapper';
+import { normalizeCepDigits, normalizeCpfDigits, normalizeUf, toPessoaEntity } from '../adapters/legacyMapper';
 import { getUserSnapshot } from '../services/userService';
+
+const VALID_CONTA_TIPOS = new Set(['corrente', 'poupanca', 'cartao_credito', 'carteira', 'investimento']);
+
+function computeNextIncomeDate(incomeDay: number): string {
+  const now = new Date();
+  let year = now.getUTCFullYear();
+  let month = now.getUTCMonth();
+  const today = now.getUTCDate();
+  if (today > incomeDay) {
+    month += 1;
+    if (month > 11) {
+      month = 0;
+      year += 1;
+    }
+  }
+  const lastDayOfMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(incomeDay, lastDayOfMonth);
+  return new Date(Date.UTC(year, month, clampedDay)).toISOString().split('T')[0];
+}
 
 const router = Router();
 
@@ -65,17 +84,46 @@ router.post('/register', async (req: Request, res: Response) => {
     const name = String(body.name || '').trim();
     const email = String(body.email || '').trim();
     const password = String(body.password || '123456');
-    const phone = String(body.phone || '11999999999');
+    const phone = String(body.phone || '').trim();
     const rawCpf = normalizeCpfDigits(body.cpf);
-    const cpfToStore = rawCpf || String(Date.now()).padStart(11, '9').slice(-11);
-    const incomeMonthlyEstimated = Number(body.incomeMonthlyEstimated ?? 5000);
-    const initialBalance = Number(body.initialBalance ?? 1000);
+    const cpfToStore = rawCpf && !/^0{11}$/.test(rawCpf) ? rawCpf : null;
+
+    const rawIncome = body.incomeMonthlyEstimated ?? body.rendaMensalEstimada;
+    const incomeMonthlyEstimated = rawIncome !== undefined && rawIncome !== null && rawIncome !== '' ? Number(rawIncome) : 0;
+    const rawIncomeDay = Number(body.incomeDay ?? body.diaRenda ?? 1);
+    const incomeDay = Number.isInteger(rawIncomeDay) && rawIncomeDay >= 1 && rawIncomeDay <= 31 ? rawIncomeDay : 1;
+
+    const accInput = body.account ?? body.conta ?? {};
+    const accountNome = String(accInput.nome ?? accInput.name ?? body.accountName ?? body.contaNome ?? '').trim();
+    const rawAccountTipo = String(accInput.tipo ?? accInput.type ?? body.accountType ?? body.contaTipo ?? 'corrente').trim();
+    const accountTipo = VALID_CONTA_TIPOS.has(rawAccountTipo) ? rawAccountTipo : 'corrente';
+    const rawBalance = accInput.saldoInicial ?? accInput.saldo_inicial ?? accInput.saldo ?? accInput.balance ?? body.initialBalance ?? 0;
+    const accountSaldo = Number.isFinite(Number(rawBalance)) ? Number(rawBalance) : 0;
+    const accountCor = String(accInput.cor ?? accInput.color ?? body.accountColor ?? body.contaCor ?? '#03bb85').trim() || '#03bb85';
+    const accountInstituicao = String(accInput.instituicao ?? body.accountInstitution ?? 'FinAI Bank').trim() || 'FinAI Bank';
+
+    const locInput = body.local ?? body.location ?? {};
+    const cidade = String(locInput.cidade ?? locInput.city ?? body.cidade ?? body.city ?? '').trim();
+    const ufRaw = String(locInput.uf ?? locInput.estado ?? locInput.state ?? body.uf ?? body.estado ?? body.state ?? '').trim();
+    const cepDigits = String(locInput.cep ?? body.cep ?? '').replace(/\D/g, '');
+    const logradouro = String(locInput.logradouro ?? locInput.address ?? body.logradouro ?? body.address ?? '').trim();
+    const numero = String(locInput.numero ?? body.numero ?? '').trim();
+    const bairro = String(locInput.bairro ?? body.bairro ?? '').trim();
+    const complemento = String(locInput.complemento ?? body.complemento ?? '').trim();
+
     const primaryGoal = body.primaryGoal;
 
     if (!name || !email || !email.includes('@') || password.length < 6) {
       return res.status(400).json({
         success: false,
         message: 'Nome, e-mail válido e senha (mín. 6 caracteres) são obrigatórios.',
+      });
+    }
+
+    if (!accountNome) {
+      return res.status(400).json({
+        success: false,
+        message: 'Nome da conta inicial é obrigatório.',
       });
     }
 
@@ -91,7 +139,17 @@ router.post('/register', async (req: Request, res: Response) => {
       const avatarUrl = `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(name)}`;
       const uRes = await client.query(
         `INSERT INTO usuario (email, senha_hash, nome, cpf_criptografado, cpf_hash, foto_url, email_verificado_em, ativo, ultimo_login_em)
-         VALUES ($1, crypt($2, gen_salt('bf')), $3, pgp_sym_encrypt($4, $5), encode(hmac($4, $6, 'sha256'), 'hex'), $7, now(), true, now())
+         VALUES (
+           $1,
+           crypt($2, gen_salt('bf')),
+           $3,
+           CASE WHEN $4::text IS NULL THEN NULL ELSE pgp_sym_encrypt($4, $5) END,
+           CASE WHEN $4::text IS NULL THEN NULL ELSE encode(hmac($4, $6, 'sha256'), 'hex') END,
+           $7,
+           now(),
+           true,
+           now()
+         )
          RETURNING id_usuario`,
         [email, password, name, cpfToStore, CPF_ENCRYPTION_KEY, CPF_HMAC_KEY, avatarUrl]
       );
@@ -109,34 +167,72 @@ router.post('/register', async (req: Request, res: Response) => {
       await client.query(
         `INSERT INTO perfil_financeiro (id_usuario, perfil_investidor, renda_mensal_estimada)
          VALUES ($1, 'moderado', $2)`,
-        [userId, Number.isFinite(incomeMonthlyEstimated) ? incomeMonthlyEstimated : 5000]
+        [userId, Number.isFinite(incomeMonthlyEstimated) && incomeMonthlyEstimated > 0 ? incomeMonthlyEstimated : 0]
       );
 
-      const cleanedPhone = phone.replace(/\D/g, '');
-      const ddd = cleanedPhone.length >= 10 ? parseInt(cleanedPhone.slice(0, 2), 10) : 11;
-      const num = cleanedPhone.length >= 10 ? cleanedPhone.slice(2, 17) : (cleanedPhone || '999999999');
-      await client.query(
-        `INSERT INTO telefone (id_usuario, codigo_pais, ddd, numero, tipo, principal, verificado)
-         VALUES ($1, 55, $2, $3, 'celular', true, false)`,
-        [userId, ddd, num]
-      );
+      if (phone) {
+        const cleanedPhone = phone.replace(/\D/g, '');
+        if (cleanedPhone.length >= 8) {
+          const ddd = cleanedPhone.length >= 10 ? parseInt(cleanedPhone.slice(0, 2), 10) : 11;
+          const num = cleanedPhone.length >= 10 ? cleanedPhone.slice(2, 17) : cleanedPhone;
+          await client.query(
+            `INSERT INTO telefone (id_usuario, codigo_pais, ddd, numero, tipo, principal, verificado)
+             VALUES ($1, 55, $2, $3, 'celular', true, false)`,
+            [userId, ddd, num]
+          );
+        }
+      }
 
-      await client.query(
-        `INSERT INTO endereco (id_usuario, cep, logradouro, numero, bairro, cidade, uf, pais, principal)
-         VALUES ($1, $2, 'Centro', 'S/N', 'Centro', 'São Paulo', 'SP', 'BR', true)`,
-        [userId, normalizeCepDigits('01001000')]
-      );
+      if (cidade || ufRaw || cepDigits || logradouro) {
+        await client.query(
+          `INSERT INTO endereco (id_usuario, cep, logradouro, numero, bairro, complemento, cidade, uf, pais, principal)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'BR', true)`,
+          [
+            userId,
+            cepDigits ? normalizeCepDigits(cepDigits) : null,
+            logradouro || null,
+            numero || null,
+            bairro || null,
+            complemento || null,
+            cidade || 'Não informada',
+            ufRaw ? normalizeUf(ufRaw) : 'SP',
+          ]
+        );
+      }
 
-      await client.query(
+      const contaRes = await client.query(
         `INSERT INTO conta (id_usuario, nome, tipo, instituicao, saldo_inicial, moeda, limite_credito, cor, ativa)
-         VALUES ($1, 'Conta Corrente Principal', 'corrente', 'FinAI Bank', $2, 'BRL', 5000, '#03bb85', true)`,
-        [userId, Number.isFinite(initialBalance) ? initialBalance : 1000]
+         VALUES ($1, $2, $3::tipo_conta, $4, $5, 'BRL', 5000, $6, true)
+         RETURNING id_conta`,
+        [userId, accountNome.slice(0, 120), accountTipo, accountInstituicao.slice(0, 120), accountSaldo, accountCor]
       );
+      const idContaPrincipal = Number(contaRes.rows[0].id_conta);
+
+      if (Number.isFinite(incomeMonthlyEstimated) && incomeMonthlyEstimated > 0) {
+        const todayStr = new Date().toISOString().split('T')[0];
+        const nextOcc = computeNextIncomeDate(incomeDay);
+        const recRes = await client.query(
+          `INSERT INTO recorrencia (
+             id_usuario, id_conta, id_categoria, tipo, descricao, valor, moeda,
+             frequencia, intervalo, dia_referencia, data_inicio, proxima_ocorrencia, ativa
+           ) VALUES ($1, $2, 8, 'receita', 'Renda Mensal Programada', $3, 'BRL', 'mensal', 1, $4, $5, $6, true)
+           RETURNING id_recorrencia`,
+          [userId, idContaPrincipal, incomeMonthlyEstimated, incomeDay, todayStr, nextOcc]
+        );
+        const idRecorrencia = Number(recRes.rows[0].id_recorrencia);
+        await client.query(
+          `INSERT INTO transacao (
+             id_usuario, id_conta, id_categoria, id_recorrencia, tipo, valor, moeda, valor_conta,
+             data_competencia, descricao, forma_pagamento, status, origem
+           ) VALUES ($1, $2, 8, $3, 'receita', $4, 'BRL', $4, $5, 'Renda Mensal Programada', 'pix', 'pendente', 'manual')`,
+          [userId, idContaPrincipal, idRecorrencia, incomeMonthlyEstimated, nextOcc]
+        );
+      }
 
       if (primaryGoal && primaryGoal.title) {
         const targetAmount = Math.max(100, Number(primaryGoal.targetAmount) || 10000);
         const months = Math.max(1, Number(primaryGoal.targetMonths) || 12);
-        const currentVal = initialBalance > 0 ? Math.min(initialBalance, targetAmount * 0.1) : 0;
+        const currentVal = 0;
         const startDate = new Date();
         const endDate = new Date(Date.now() + months * 30 * 86400000);
         await client.query(

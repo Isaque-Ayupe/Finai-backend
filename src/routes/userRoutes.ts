@@ -224,19 +224,25 @@ router.put('/local', async (req: Request, res: Response) => {
       );
       row = upd.rows[0];
     } else {
+      if (!cidade || !String(cidade).trim() || !uf) {
+        return res.status(400).json({
+          success: false,
+          message: 'Cidade e UF são obrigatórios para cadastrar um novo endereço.',
+        });
+      }
       const ins = await query(
         `INSERT INTO endereco (id_usuario, cep, logradouro, numero, bairro, complemento, cidade, uf, pais, principal)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true)
          RETURNING *`,
         [
           userId,
-          cep || '01001000',
-          logradouro ? String(logradouro) : 'Centro',
-          numero ? String(numero) : 'S/N',
-          bairro ? String(bairro) : 'Centro',
-          complemento ? String(complemento) : null,
-          cidade ? String(cidade) : 'São Paulo',
-          uf || 'SP',
+          cep,
+          logradouro !== null ? String(logradouro) : null,
+          numero !== null ? String(numero) : null,
+          bairro !== null ? String(bairro) : null,
+          complemento !== null ? String(complemento) : null,
+          cidade !== null ? String(cidade) : null,
+          uf,
           pais || 'BR',
         ]
       );

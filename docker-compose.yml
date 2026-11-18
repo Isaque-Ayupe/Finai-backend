@@ -10,13 +10,13 @@ services:
       NODE_ENV: production
       DB_HOST: finai-postgres
       DB_PORT: 5432
-      DB_NAME: FINai
+      DB_NAME: FinAI
       DB_USER: postgres
-      DB_PASSWORD: ${DB_PASSWORD:-finai#20@26}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:finai%2320%4026@finai-postgres:5432/FINai}
+      DB_PASSWORD: ${DB_PASSWORD:-Fin@ai#26}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://postgres:Fin%40ai%2326@finai-postgres:5432/FinAI}
       CPF_ENCRYPTION_KEY: ${CPF_ENCRYPTION_KEY:-finai_dev_lgpd_key_2026}
       CPF_HMAC_KEY: ${CPF_HMAC_KEY:-finai#20@26}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-AIzaSyD3jlNPsNrwVpZZc-WQZnj4Qc_zcZLB0qo}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173,http://localhost:3000}
     ports:
       - "3001:3001"

@@ -42,7 +42,7 @@ app.get('/api/health', async (_req: Request, res: Response) => {
       service: 'finai-backend',
       database: {
         connected: true,
-        name: dbRes.rows[0]?.database || 'FINai',
+        name: dbRes.rows[0]?.database || 'FinAI',
       },
       timestamp: new Date().toISOString(),
     });

@@ -695,6 +695,113 @@ export async function deleteTransactionRecord(
   });
 }
 
+async function syncParcelamentoCompletion(client: PoolClient, idParcelamento: number) {
+  const parcRes = await client.query(
+    `SELECT p.id_parcelamento, p.valor_total, p.valor_entrada, p.ativa,
+            COUNT(t.id_transacao) FILTER (WHERE t.status = 'pendente' AND t.numero_parcela IS NOT NULL AND t.excluido_em IS NULL) AS parcelas_restantes,
+            COALESCE(SUM(t.valor) FILTER (WHERE t.status = 'confirmada' AND t.numero_parcela IS NOT NULL AND t.excluido_em IS NULL), 0) AS valor_parcelas_pagas
+     FROM parcelamento p
+     LEFT JOIN transacao t ON t.id_parcelamento = p.id_parcelamento
+     WHERE p.id_parcelamento = $1
+     GROUP BY p.id_parcelamento`,
+    [idParcelamento]
+  );
+  if (parcRes.rows.length === 0) return;
+  const p = parcRes.rows[0];
+  const parcelasRestantes = Number(p.parcelas_restantes || 0);
+  const valorPagoTotal = Number(p.valor_entrada || 0) + Number(p.valor_parcelas_pagas || 0);
+  const valorTotal = Number(p.valor_total || 0);
+  const isQuitado = parcelasRestantes === 0 || (valorTotal > 0 && valorPagoTotal + 0.01 >= valorTotal);
+  if (isQuitado && p.ativa) {
+    await client.query(`UPDATE parcelamento SET ativa = false WHERE id_parcelamento = $1`, [idParcelamento]);
+  } else if (!isQuitado && !p.ativa) {
+    await client.query(`UPDATE parcelamento SET ativa = true WHERE id_parcelamento = $1`, [idParcelamento]);
+  }
+}
+
+export async function updateTransactionStatusRecord(
+  idUsuario: number,
+  idTransacao: number,
+  rawStatus: string,
+  ator: 'usuario' | 'agente' = 'usuario'
+) {
+  const newStatus = toStatusV2(rawStatus);
+  const updatedId = await withTransaction(async (client: PoolClient) => {
+    const curRes = await client.query(
+      `SELECT * FROM transacao WHERE id_transacao = $1 AND id_usuario = $2 AND excluido_em IS NULL FOR UPDATE`,
+      [idTransacao, idUsuario]
+    );
+    if (curRes.rows.length === 0) {
+      return null;
+    }
+
+    const row = curRes.rows[0];
+    const oldStatus = row.status as 'confirmada' | 'pendente' | 'cancelada';
+    const valor = Number(row.valor);
+
+    if (oldStatus !== newStatus) {
+      let delta = 0;
+      if (oldStatus === 'confirmada' && newStatus !== 'confirmada') {
+        delta = row.tipo === 'receita' ? -valor : row.tipo === 'despesa' ? valor : 0;
+      } else if (oldStatus !== 'confirmada' && newStatus === 'confirmada') {
+        delta = row.tipo === 'receita' ? valor : row.tipo === 'despesa' ? -valor : 0;
+      }
+
+      if (delta !== 0) {
+        await client.query(
+          `UPDATE conta SET saldo_inicial = saldo_inicial + $2, atualizado_em = now() WHERE id_conta = $1`,
+          [row.id_conta, delta]
+        );
+      }
+
+      await client.query(
+        `UPDATE transacao
+         SET status = $2::status_transacao,
+             data_efetivacao = CASE WHEN $2 = 'confirmada' THEN COALESCE(data_efetivacao, CURRENT_DATE) ELSE data_efetivacao END,
+             atualizado_em = now()
+         WHERE id_transacao = $1`,
+        [idTransacao, newStatus]
+      );
+
+      if (row.id_parcelamento) {
+        await syncParcelamentoCompletion(client, Number(row.id_parcelamento));
+      }
+
+      await client.query(
+        `INSERT INTO log_auditoria (id_usuario, ator, acao, entidade, id_entidade, dados_antes, dados_depois)
+         VALUES ($1, $2::ator_auditoria, 'atualizar', 'transacao', $3, $4::jsonb, $5::jsonb)`,
+        [
+          idUsuario,
+          ator,
+          idTransacao,
+          JSON.stringify({ status: oldStatus, valor, tipo: row.tipo }),
+          JSON.stringify({ status: newStatus, valor, tipo: row.tipo }),
+        ]
+      );
+    }
+
+    return idTransacao;
+  });
+
+  if (!updatedId) return null;
+
+  const enrichedRes = await query(
+    `SELECT t.*,
+            c.nome AS categoria_nome,
+            c.cor AS categoria_cor,
+            c.icone AS categoria_icone,
+            ct.nome AS conta_nome,
+            ct.tipo AS conta_tipo
+     FROM transacao t
+     LEFT JOIN categoria c ON c.id_categoria = t.id_categoria
+     LEFT JOIN conta ct ON ct.id_conta = t.id_conta
+     WHERE t.id_transacao = $1`,
+    [updatedId]
+  );
+
+  return toEnrichedTransaction(enrichedRes.rows[0], []);
+}
+
 export async function createMetaRecord(
   idUsuario: number,
   input: {
@@ -1373,9 +1480,8 @@ export async function createParcelamentoRecord(idUsuario: number, input: CreateP
         );
       }
 
-      // Parcela 1 pode ser confirmada se já for mês atual ou passado
-      const isParcela1Current = n === 1 && parcelYearMonth <= currentYearMonth;
-      const statusParcela: 'confirmada' | 'pendente' = isParcela1Current ? 'confirmada' : 'pendente';
+      // Todas as parcelas sao geradas inicialmente como 'pendente'
+      const statusParcela: 'pendente' = 'pendente';
       const formaPgto = isCartao ? 'credito' : 'outro';
 
       await client.query(
@@ -1385,7 +1491,7 @@ export async function createParcelamentoRecord(idUsuario: number, input: CreateP
            descricao, forma_pagamento, status, origem
          ) VALUES (
            $1, $2, $3, $4, $5, $6,
-           'despesa', $7, 'BRL', $7, $8, $8,
+           'despesa', $7, 'BRL', $7, $8, NULL,
            $9, $10::forma_pagamento, $11::status_transacao, 'manual'
          )`,
         [
@@ -1402,14 +1508,6 @@ export async function createParcelamentoRecord(idUsuario: number, input: CreateP
           statusParcela,
         ]
       );
-
-      // Se confirmada e não for cartão de crédito, debita da conta
-      if (statusParcela === 'confirmada' && conta.tipo !== 'cartao_credito' && !isCartao) {
-        await client.query(
-          'UPDATE conta SET saldo_inicial = saldo_inicial - $1, atualizado_em = now() WHERE id_conta = $2',
-          [valorDaParcela, idConta]
-        );
-      }
 
       // Se tiver fatura, acumula valor total na fatura
       if (idFatura) {
@@ -1571,6 +1669,63 @@ export async function updateParcelamentoRecord(
       parcelamento: toParcelamentoEntity(aggRes.rows[0]),
     };
   });
+}
+
+export async function pagarParcelaRecord(
+  idUsuario: number,
+  idParcelamento: number,
+  idTransacao?: number,
+  ator: 'usuario' | 'agente' = 'usuario'
+) {
+  const targetRes = idTransacao
+    ? await query(
+        `SELECT id_transacao FROM transacao
+         WHERE id_transacao = $1 AND id_parcelamento = $2 AND id_usuario = $3 AND status = 'pendente' AND excluido_em IS NULL
+         LIMIT 1`,
+        [idTransacao, idParcelamento, idUsuario]
+      )
+    : await query(
+        `SELECT id_transacao FROM transacao
+         WHERE id_parcelamento = $1 AND id_usuario = $2 AND status = 'pendente' AND numero_parcela IS NOT NULL AND excluido_em IS NULL
+         ORDER BY numero_parcela ASC
+         LIMIT 1`,
+        [idParcelamento, idUsuario]
+      );
+
+  if (targetRes.rows.length === 0) {
+    throw new Error('Nenhuma parcela pendente encontrada para este parcelamento.');
+  }
+
+  const transacao = await updateTransactionStatusRecord(
+    idUsuario,
+    Number(targetRes.rows[0].id_transacao),
+    'confirmada',
+    ator
+  );
+
+  const aggRes = await query(
+    `SELECT p.*,
+            c.nome AS conta_nome,
+            c.cor AS conta_cor,
+            c.instituicao AS conta_instituicao,
+            c.tem_cartao_credito AS conta_tem_cartao_credito,
+            COUNT(t.id_transacao) FILTER (WHERE t.status = 'confirmada' AND t.numero_parcela IS NOT NULL) AS parcelas_pagas,
+            COUNT(t.id_transacao) FILTER (WHERE t.status = 'pendente' AND t.numero_parcela IS NOT NULL) AS parcelas_restantes,
+            COALESCE(SUM(t.valor) FILTER (WHERE t.status = 'confirmada' AND t.numero_parcela IS NOT NULL), 0) AS valor_pago,
+            MIN(t.data_competencia) FILTER (WHERE t.status = 'pendente' AND t.numero_parcela IS NOT NULL) AS proxima_parcela_data
+     FROM parcelamento p
+     LEFT JOIN conta c ON c.id_conta = p.id_conta
+     LEFT JOIN transacao t ON t.id_parcelamento = p.id_parcelamento AND t.excluido_em IS NULL
+     WHERE p.id_parcelamento = $1 AND p.id_usuario = $2
+     GROUP BY p.id_parcelamento, c.id_conta`,
+    [idParcelamento, idUsuario]
+  );
+
+  return {
+    success: true,
+    parcelamento: aggRes.rows[0] ? toParcelamentoEntity(aggRes.rows[0]) : null,
+    transacao,
+  };
 }
 
 export async function deleteParcelamentoRecord(

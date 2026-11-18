@@ -6,9 +6,9 @@ dotenv.config();
 const connectionString =
   process.env.DATABASE_URL ||
   `postgresql://${process.env.DB_USER || 'postgres'}:${encodeURIComponent(
-    process.env.DB_PASSWORD || 'finai#20@26'
+    process.env.DB_PASSWORD || 'Fin@ai#26'
   )}@${process.env.DB_HOST || 'localhost'}:${process.env.DB_PORT || '5432'}/${
-    process.env.DB_NAME || 'FINai'
+    process.env.DB_NAME || 'FinAI'
   }`;
 
 export const pool = new Pool({

@@ -42,42 +42,9 @@ export async function getUserSnapshot(idUsuario: number) {
     ),
   ]);
 
-  const perfil = perfilRes.rows[0]
-    ? toPerfilEntity(perfilRes.rows[0])
-    : {
-        ID_PERFIL: 1,
-        ID_PESSOA: idUsuario,
-        PERFIL: 'moderado' as const,
-        RENDA_MENSAL_ESTIMADA: 8500.0,
-        CRIADO_EM: new Date().toISOString(),
-      };
-
-  const telefone = telRes.rows[0]
-    ? toTelefoneEntity(telRes.rows[0])
-    : {
-        ID_TELEFONE: 1,
-        ID_PESSOA: idUsuario,
-        DDD: 11,
-        TELEFONE: '98452-1920',
-        TIPO: 'whatsapp' as const,
-        PRINCIPAL: true,
-        VERIFICADO: true,
-      };
-
-  const local = locRes.rows[0]
-    ? toLocalEntity(locRes.rows[0])
-    : {
-        ID_LOCAL: 1,
-        ID_PESSOA: idUsuario,
-        CEP: '01310-100',
-        LOGRADOURO: 'Avenida Paulista',
-        NUMERO: '1500',
-        BAIRRO: 'Bela Vista',
-        COMPLEMENTO: 'Apt 142',
-        CIDADE: 'São Paulo',
-        ESTADO: 'SP',
-        PAIS: 'Brasil',
-      };
+  const perfil = perfilRes.rows[0] ? toPerfilEntity(perfilRes.rows[0]) : null;
+  const telefone = telRes.rows[0] ? toTelefoneEntity(telRes.rows[0]) : null;
+  const local = locRes.rows[0] ? toLocalEntity(locRes.rows[0]) : null;
 
   const contas = contasRes.rows.map(toContaEntity);
   const metas = metasRes.rows.map(toMetaEntity);
@@ -92,15 +59,15 @@ export async function getUserSnapshot(idUsuario: number) {
     name: pessoa.Nome,
     email: pessoa.Email,
     cpf: pessoa.CPF,
-    phone: `+55 (${telefone.DDD}) ${telefone.TELEFONE}`,
-    address: `${local.LOGRADOURO || ''}${local.NUMERO ? `, ${local.NUMERO}` : ''}`,
-    city: local.CIDADE,
-    state: local.ESTADO,
+    phone: telefone ? `+55 (${telefone.DDD}) ${telefone.TELEFONE}` : '',
+    address: local ? `${local.LOGRADOURO || ''}${local.NUMERO ? `, ${local.NUMERO}` : ''}` : '',
+    city: local?.CIDADE || '',
+    state: local?.ESTADO || '',
     avatarUrl: pessoa.FOTO_URL || '',
     tier: 'Pro FinAI' as const,
-    incomeMonthlyEstimated: perfil.RENDA_MENSAL_ESTIMADA || 8500.0,
+    incomeMonthlyEstimated: perfil?.RENDA_MENSAL_ESTIMADA ?? 0,
     savingsGoalMonthly: 2500.0,
-    riskProfile: perfil.PERFIL,
+    riskProfile: perfil?.PERFIL || 'moderado',
     totalInvested,
     availableBalance,
     createdAt: pessoa.CRIADO_EM.split('T')[0],

@@ -2,3 +2,4 @@
 .maestri
 .env
 *.log
+node_modules
