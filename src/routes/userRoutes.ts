@@ -1,4 +1,7 @@
 import { Router, Request, Response } from 'express';
+import multer from 'multer';
+import path from 'path';
+import fs from 'fs';
 import { CPF_ENCRYPTION_KEY, CPF_HMAC_KEY, extractUserId, query } from '../config/db';
 import {
   normalizeCepDigits,
@@ -12,7 +15,59 @@ import {
 } from '../adapters/legacyMapper';
 import { getUserSnapshot } from '../services/userService';
 
+const AVATARS_DIR = path.resolve(process.cwd(), 'uploads', 'avatars');
+fs.mkdirSync(AVATARS_DIR, { recursive: true });
+
+const ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif']);
+const avatarStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    fs.mkdirSync(AVATARS_DIR, { recursive: true });
+    cb(null, AVATARS_DIR);
+  },
+  filename: (req, file, cb) => {
+    const userId = (req as any).userId || 'user';
+    const ext = path.extname(file.originalname || '').toLowerCase() || '.png';
+    const safeExt = ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext) ? ext : '.png';
+    cb(null, `avatar-${userId}-${Date.now()}${safeExt}`);
+  },
+});
+
+const uploadAvatar = multer({
+  storage: avatarStorage,
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_IMAGE_MIME.has(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Formato de imagem inválido. Envie PNG, JPG, WEBP ou GIF.'));
+    }
+  },
+});
+
 const router = Router();
+
+router.post('/avatar', (req: Request, res: Response) => {
+  uploadAvatar.single('avatar')(req, res, async (uploadErr: any) => {
+    try {
+      if (uploadErr) {
+        return res.status(400).json({ success: false, message: uploadErr.message || 'Erro ao processar upload.' });
+      }
+      const userId = extractUserId(req);
+      if (!req.file) {
+        return res.status(400).json({ success: false, message: 'Nenhum arquivo de imagem enviado (campo "avatar").' });
+      }
+      const relativeUrl = `/uploads/avatars/${req.file.filename}`;
+      await query(
+        `UPDATE usuario SET foto_url = $2, atualizado_em = now() WHERE id_usuario = $1 AND excluido_em IS NULL`,
+        [userId, relativeUrl]
+      );
+      return res.json({ success: true, foto_url: relativeUrl, avatarUrl: relativeUrl });
+    } catch (err: any) {
+      console.error('POST /api/user/avatar error:', err);
+      return res.status(500).json({ success: false, message: 'Erro ao salvar foto de perfil.' });
+    }
+  });
+});
 
 router.get('/', async (req: Request, res: Response) => {
   try {

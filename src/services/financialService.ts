@@ -97,9 +97,18 @@ export async function listCategorias(idUsuario: number) {
   return res.rows.map(toCategoriaEntity);
 }
 
+function getSaoPauloDateStr(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
 export async function listEnrichedTransactions(
   idUsuario: number,
-  filters?: { tipo?: string; idCategoria?: number; idConta?: number; limit?: number }
+  filters?: { tipo?: string; idCategoria?: number; idConta?: number; limit?: number; startDate?: string; endDate?: string }
 ) {
   const params: any[] = [idUsuario];
   let where = 't.id_usuario = $1 AND t.excluido_em IS NULL';
@@ -125,6 +134,16 @@ export async function listEnrichedTransactions(
   if (filters?.idConta) {
     params.push(filters.idConta);
     where += ` AND t.id_conta = $${params.length}`;
+  }
+
+  if (filters?.startDate && /^\d{4}-\d{2}-\d{2}/.test(filters.startDate)) {
+    params.push(filters.startDate.slice(0, 10));
+    where += ` AND t.data_competencia >= $${params.length}::date`;
+  }
+
+  if (filters?.endDate && /^\d{4}-\d{2}-\d{2}/.test(filters.endDate)) {
+    params.push(filters.endDate.slice(0, 10));
+    where += ` AND t.data_competencia <= $${params.length}::date`;
   }
 
   const limitClause = filters?.limit && filters.limit > 0 ? `LIMIT ${Math.min(500, filters.limit)}` : '';
@@ -306,9 +325,15 @@ export async function createTransactionRecord(input: CreateTransactionInput) {
   return toEnrichedTransaction(enrichedRes.rows[0], []);
 }
 
-export async function getFinancialMetrics(idUsuario: number) {
+export async function getFinancialMetrics(
+  idUsuario: number,
+  filters?: { startDate?: string; endDate?: string }
+) {
   const [txs, contas] = await Promise.all([
-    listEnrichedTransactions(idUsuario),
+    listEnrichedTransactions(idUsuario, {
+      startDate: filters?.startDate,
+      endDate: filters?.endDate,
+    }),
     listContas(idUsuario),
   ]);
 
@@ -1257,6 +1282,169 @@ export async function createRecorrenciaRecord(input: {
   return toRecorrenciaEntity(res.rows[0]);
 }
 
+export async function updateRecorrenciaRecord(
+  idUsuario: number,
+  idRecorrencia: number,
+  input: {
+    idConta?: number;
+    idCategoria?: number | null;
+    tipo?: 'receita' | 'despesa' | 'transferencia';
+    descricao?: string;
+    valor?: number;
+    frequencia?: 'diaria' | 'semanal' | 'mensal' | 'anual';
+    intervalo?: number;
+    diaReferencia?: number | null;
+    dataInicio?: string;
+    dataFim?: string | null;
+    proximaOcorrencia?: string;
+    ativa?: boolean;
+  }
+) {
+  const curRes = await query(
+    'SELECT * FROM recorrencia WHERE id_recorrencia = $1 AND id_usuario = $2',
+    [idRecorrencia, idUsuario]
+  );
+  if (curRes.rows.length === 0) {
+    return null;
+  }
+  const cur = curRes.rows[0];
+
+  if (input.valor !== undefined && (!Number.isFinite(input.valor) || input.valor <= 0)) {
+    throw new Error('Valor da recorrência deve ser maior que zero.');
+  }
+
+  if (input.idConta !== undefined) {
+    const accRes = await query(
+      'SELECT id_conta FROM conta WHERE id_conta = $1 AND id_usuario = $2 AND excluido_em IS NULL',
+      [input.idConta, idUsuario]
+    );
+    if (accRes.rows.length === 0) {
+      throw new Error('Conta financeira não encontrada para este usuário.');
+    }
+  }
+
+  const nextTipo = input.tipo ?? cur.tipo;
+  const nextFreq = input.frequencia ?? cur.frequencia;
+  const nextIntervalo = input.intervalo !== undefined ? Math.max(1, Number(input.intervalo) || 1) : Number(cur.intervalo);
+  const nextDataInicio =
+    input.dataInicio && /^\d{4}-\d{2}-\d{2}/.test(input.dataInicio)
+      ? input.dataInicio.slice(0, 10)
+      : toIsoDate(cur.data_inicio);
+  const nextDataFim =
+    input.dataFim === null
+      ? null
+      : input.dataFim && /^\d{4}-\d{2}-\d{2}/.test(input.dataFim)
+      ? input.dataFim.slice(0, 10)
+      : cur.data_fim
+      ? toIsoDate(cur.data_fim)
+      : null;
+
+  const nextDiaRef =
+    input.diaReferencia === null
+      ? null
+      : input.diaReferencia !== undefined
+      ? Number.isInteger(input.diaReferencia) && input.diaReferencia >= 1 && input.diaReferencia <= 31
+        ? input.diaReferencia
+        : cur.dia_referencia
+      : cur.dia_referencia;
+
+  const scheduleChanged =
+    input.frequencia !== undefined ||
+    input.intervalo !== undefined ||
+    input.diaReferencia !== undefined ||
+    input.dataInicio !== undefined;
+
+  const nextProx =
+    input.proximaOcorrencia && /^\d{4}-\d{2}-\d{2}/.test(input.proximaOcorrencia)
+      ? input.proximaOcorrencia.slice(0, 10)
+      : scheduleChanged
+      ? calculateNextOccurrence(nextDataInicio, nextFreq, nextIntervalo, nextDiaRef || undefined)
+      : cur.proxima_ocorrencia
+      ? toIsoDate(cur.proxima_ocorrencia)
+      : null;
+
+  const nextDescricao =
+    input.descricao !== undefined ? String(input.descricao).trim().slice(0, 255) || cur.descricao : cur.descricao;
+  const nextValor = input.valor !== undefined ? input.valor : Number(cur.valor);
+  const nextContaId = input.idConta !== undefined ? input.idConta : Number(cur.id_conta);
+  const nextCatId =
+    input.idCategoria !== undefined ? input.idCategoria : cur.id_categoria != null ? Number(cur.id_categoria) : null;
+  const nextAtiva = input.ativa !== undefined ? Boolean(input.ativa) : Boolean(cur.ativa);
+
+  const upd = await query(
+    `UPDATE recorrencia
+     SET id_conta = $3,
+         id_categoria = $4,
+         tipo = $5::tipo_transacao,
+         descricao = $6,
+         valor = $7,
+         frequencia = $8::frequencia,
+         intervalo = $9,
+         dia_referencia = $10,
+         data_inicio = $11,
+         data_fim = $12,
+         proxima_ocorrencia = $13,
+         ativa = $14
+     WHERE id_recorrencia = $1 AND id_usuario = $2
+     RETURNING *`,
+    [
+      idRecorrencia,
+      idUsuario,
+      nextContaId,
+      nextCatId,
+      nextTipo,
+      nextDescricao,
+      nextValor,
+      nextFreq,
+      nextIntervalo,
+      nextDiaRef,
+      nextDataInicio,
+      nextDataFim,
+      nextProx,
+      nextAtiva,
+    ]
+  );
+
+  const joined = await query(
+    `SELECT r.*, c.nome AS categoria_nome, ct.nome AS conta_nome
+     FROM recorrencia r
+     LEFT JOIN categoria c ON c.id_categoria = r.id_categoria
+     LEFT JOIN conta ct ON ct.id_conta = r.id_conta
+     WHERE r.id_recorrencia = $1 AND r.id_usuario = $2`,
+    [upd.rows[0].id_recorrencia, idUsuario]
+  );
+
+  return toRecorrenciaEntity(joined.rows[0]);
+}
+
+export async function toggleRecorrenciaRecord(
+  idUsuario: number,
+  idRecorrencia: number,
+  explicitAtiva?: boolean
+) {
+  const upd = await query(
+    `UPDATE recorrencia
+     SET ativa = COALESCE($3, NOT ativa)
+     WHERE id_recorrencia = $1 AND id_usuario = $2
+     RETURNING id_recorrencia`,
+    [idRecorrencia, idUsuario, explicitAtiva !== undefined ? explicitAtiva : null]
+  );
+  if (upd.rows.length === 0) {
+    return null;
+  }
+
+  const joined = await query(
+    `SELECT r.*, c.nome AS categoria_nome, ct.nome AS conta_nome
+     FROM recorrencia r
+     LEFT JOIN categoria c ON c.id_categoria = r.id_categoria
+     LEFT JOIN conta ct ON ct.id_conta = r.id_conta
+     WHERE r.id_recorrencia = $1 AND r.id_usuario = $2`,
+    [idRecorrencia, idUsuario]
+  );
+
+  return toRecorrenciaEntity(joined.rows[0]);
+}
+
 export function addMonthsToDate(baseDateStr: string, monthsToAdd: number): string {
   const parts = baseDateStr.split('-');
   const y = parseInt(parts[0], 10);
@@ -1392,7 +1580,7 @@ export async function createParcelamentoRecord(idUsuario: number, input: CreateP
       ? input.dataPrimeiraParcela.slice(0, 10)
       : new Date().toISOString().split('T')[0];
   const idCategoria = input.idCategoria ? Number(input.idCategoria) : 7;
-  const currentYearMonth = new Date().toISOString().slice(0, 7);
+  const currentYearMonth = getSaoPauloDateStr().slice(0, 7);
 
   return await withTransaction(async (client: PoolClient) => {
     // 1. Valida a conta e o usuário

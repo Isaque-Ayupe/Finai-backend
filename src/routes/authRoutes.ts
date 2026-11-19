@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { CPF_ENCRYPTION_KEY, CPF_HMAC_KEY, query, withTransaction } from '../config/db';
 import { normalizeCepDigits, normalizeCpfDigits, normalizeUf, toPessoaEntity } from '../adapters/legacyMapper';
 import { getUserSnapshot } from '../services/userService';
+import { extractBearerToken, generateSessionToken, hashSessionToken } from '../middleware/auth';
 
 const VALID_CONTA_TIPOS = new Set(['corrente', 'poupanca', 'cartao_credito', 'carteira', 'investimento']);
 
@@ -46,7 +47,7 @@ router.post('/login', async (req: Request, res: Response) => {
     if (found.rows.length === 0) {
       return res.status(401).json({
         success: false,
-        message: 'E-mail ou senha incorretos. Use a conta demo ou cadastre-se no onboarding.',
+        message: 'E-mail ou senha incorretos.',
       });
     }
 
@@ -54,9 +55,20 @@ router.post('/login', async (req: Request, res: Response) => {
     if (!password || !row.password_match) {
       return res.status(401).json({
         success: false,
-        message: 'E-mail ou senha incorretos. Use a conta demo ou cadastre-se no onboarding.',
+        message: 'E-mail ou senha incorretos.',
       });
     }
+
+    const token = generateSessionToken();
+    const tokenHash = hashSessionToken(token);
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 300) || null;
+    const ip = req.ip || null;
+
+    await query(
+      `INSERT INTO sessao_login (id_usuario, refresh_token_hash, ip, user_agent, expira_em)
+       VALUES ($1, $2, $3::inet, $4, now() + interval '7 days')`,
+      [row.id_usuario, tokenHash, ip, userAgent]
+    );
 
     await query('UPDATE usuario SET ultimo_login_em = now() WHERE id_usuario = $1', [row.id_usuario]);
     await query(
@@ -68,13 +80,30 @@ router.post('/login', async (req: Request, res: Response) => {
     const snapshot = await getUserSnapshot(Number(row.id_usuario));
     return res.json({
       success: true,
-      token: `finai-session-${row.uuid}`,
+      token,
       pessoa: toPessoaEntity(row),
       ...snapshot,
     });
   } catch (err: any) {
     console.error('Login error:', err);
     return res.status(500).json({ success: false, message: 'Erro interno no login.' });
+  }
+});
+
+router.post('/logout', async (req: Request, res: Response) => {
+  try {
+    const token = extractBearerToken(req);
+    if (token) {
+      const tokenHash = hashSessionToken(token);
+      await query(
+        'UPDATE sessao_login SET revogada_em = now() WHERE refresh_token_hash = $1 AND revogada_em IS NULL',
+        [tokenHash]
+      );
+    }
+    return res.json({ success: true });
+  } catch (err: any) {
+    console.error('Logout error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao encerrar sessão.' });
   }
 });
 
@@ -93,14 +122,23 @@ router.post('/register', async (req: Request, res: Response) => {
     const rawIncomeDay = Number(body.incomeDay ?? body.diaRenda ?? 1);
     const incomeDay = Number.isInteger(rawIncomeDay) && rawIncomeDay >= 1 && rawIncomeDay <= 31 ? rawIncomeDay : 1;
 
-    const accInput = body.account ?? body.conta ?? {};
-    const accountNome = String(accInput.nome ?? accInput.name ?? body.accountName ?? body.contaNome ?? '').trim();
-    const rawAccountTipo = String(accInput.tipo ?? accInput.type ?? body.accountType ?? body.contaTipo ?? 'corrente').trim();
-    const accountTipo = VALID_CONTA_TIPOS.has(rawAccountTipo) ? rawAccountTipo : 'corrente';
-    const rawBalance = accInput.saldoInicial ?? accInput.saldo_inicial ?? accInput.saldo ?? accInput.balance ?? body.initialBalance ?? 0;
-    const accountSaldo = Number.isFinite(Number(rawBalance)) ? Number(rawBalance) : 0;
-    const accountCor = String(accInput.cor ?? accInput.color ?? body.accountColor ?? body.contaCor ?? '#03bb85').trim() || '#03bb85';
-    const accountInstituicao = String(accInput.instituicao ?? body.accountInstitution ?? 'FinAI Bank').trim() || 'FinAI Bank';
+    const rawAccounts: any[] =
+      Array.isArray(body.accounts) && body.accounts.length > 0
+        ? body.accounts
+        : body.account || body.conta || body.accountName || body.contaNome
+        ? [body.account ?? body.conta ?? body]
+        : [];
+
+    const accountsToCreate = rawAccounts.map((acc) => {
+      const nome = String(acc?.nome ?? acc?.name ?? acc?.accountName ?? acc?.contaNome ?? '').trim();
+      const rawTipo = String(acc?.tipo ?? acc?.type ?? acc?.accountType ?? acc?.contaTipo ?? 'corrente').trim();
+      const tipo = VALID_CONTA_TIPOS.has(rawTipo) ? rawTipo : 'corrente';
+      const rawBalance = acc?.saldoInicial ?? acc?.saldo_inicial ?? acc?.saldo ?? acc?.balance ?? body.initialBalance ?? 0;
+      const saldoInicial = Number.isFinite(Number(rawBalance)) ? Number(rawBalance) : 0;
+      const cor = String(acc?.cor ?? acc?.color ?? acc?.accountColor ?? acc?.contaCor ?? '#03bb85').trim() || '#03bb85';
+      const instituicao = String(acc?.instituicao ?? acc?.accountInstitution ?? 'FinAI Bank').trim() || 'FinAI Bank';
+      return { nome, tipo, saldoInicial, cor, instituicao };
+    });
 
     const locInput = body.local ?? body.location ?? {};
     const cidade = String(locInput.cidade ?? locInput.city ?? body.cidade ?? body.city ?? '').trim();
@@ -120,10 +158,10 @@ router.post('/register', async (req: Request, res: Response) => {
       });
     }
 
-    if (!accountNome) {
+    if (accountsToCreate.length === 0 || accountsToCreate.some((a) => !a.nome)) {
       return res.status(400).json({
         success: false,
-        message: 'Nome da conta inicial é obrigatório.',
+        message: 'Pelo menos uma conta inicial com nome válido é obrigatória.',
       });
     }
 
@@ -135,8 +173,13 @@ router.post('/register', async (req: Request, res: Response) => {
       });
     }
 
+    const sessionToken = generateSessionToken();
+    const sessionTokenHash = hashSessionToken(sessionToken);
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 300) || null;
+    const ip = req.ip || null;
+
     const newUserId = await withTransaction(async (client) => {
-      const avatarUrl = `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(name)}`;
+      const avatarUrl = body.foto_url ? String(body.foto_url).trim() : null;
       const uRes = await client.query(
         `INSERT INTO usuario (email, senha_hash, nome, cpf_criptografado, cpf_hash, foto_url, email_verificado_em, ativo, ultimo_login_em)
          VALUES (
@@ -154,6 +197,12 @@ router.post('/register', async (req: Request, res: Response) => {
         [email, password, name, cpfToStore, CPF_ENCRYPTION_KEY, CPF_HMAC_KEY, avatarUrl]
       );
       const userId = Number(uRes.rows[0].id_usuario);
+
+      await client.query(
+        `INSERT INTO sessao_login (id_usuario, refresh_token_hash, ip, user_agent, expira_em)
+         VALUES ($1, $2, $3::inet, $4, now() + interval '7 days')`,
+        [userId, sessionTokenHash, ip, userAgent]
+      );
 
       await client.query(
         `INSERT INTO usuario_configuracao (id_usuario, moeda_principal, fuso_horario, idioma)
@@ -200,13 +249,17 @@ router.post('/register', async (req: Request, res: Response) => {
         );
       }
 
-      const contaRes = await client.query(
-        `INSERT INTO conta (id_usuario, nome, tipo, instituicao, saldo_inicial, moeda, limite_credito, cor, ativa)
-         VALUES ($1, $2, $3::tipo_conta, $4, $5, 'BRL', 5000, $6, true)
-         RETURNING id_conta`,
-        [userId, accountNome.slice(0, 120), accountTipo, accountInstituicao.slice(0, 120), accountSaldo, accountCor]
-      );
-      const idContaPrincipal = Number(contaRes.rows[0].id_conta);
+      const createdAccountIds: number[] = [];
+      for (const acc of accountsToCreate) {
+        const contaRes = await client.query(
+          `INSERT INTO conta (id_usuario, nome, tipo, instituicao, saldo_inicial, moeda, limite_credito, cor, ativa)
+           VALUES ($1, $2, $3::tipo_conta, $4, $5, 'BRL', 5000, $6, true)
+           RETURNING id_conta`,
+          [userId, acc.nome.slice(0, 120), acc.tipo, acc.instituicao.slice(0, 120), acc.saldoInicial, acc.cor]
+        );
+        createdAccountIds.push(Number(contaRes.rows[0].id_conta));
+      }
+      const idContaPrincipal = createdAccountIds[0];
 
       if (Number.isFinite(incomeMonthlyEstimated) && incomeMonthlyEstimated > 0) {
         const todayStr = new Date().toISOString().split('T')[0];
@@ -277,6 +330,7 @@ router.post('/register', async (req: Request, res: Response) => {
     const snapshot = await getUserSnapshot(newUserId);
     return res.status(201).json({
       success: true,
+      token: sessionToken,
       ...snapshot,
     });
   } catch (err: any) {

@@ -927,7 +927,12 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
         titulo: { type: Type.STRING, description: 'Nome da meta (ex: Viagem Europa, Reserva)' },
         valorAlvo: { type: Type.NUMBER, description: 'Valor objetivo total em reais' },
         valorAtual: { type: Type.NUMBER, description: 'Valor inicial já guardado (opcional)' },
-        prazoMeses: { type: Type.NUMBER, description: 'Prazo desejado em meses (opcional)' },
+        prazoMeses: { type: Type.NUMBER, description: 'Prazo desejado em meses (opcional, usado apenas se dataAlvo não for informada)' },
+        dataAlvo: {
+          type: Type.STRING,
+          description:
+            'Data alvo exata no formato YYYY-MM-DD conforme solicitado pelo usuário (ex: julho de 2028 -> 2028-07-01 ou 2028-07-31). Nunca inventar outra data.',
+        },
       },
       required: ['titulo', 'valorAlvo'],
     },
@@ -1453,7 +1458,24 @@ async function runDeterministicAgent(idUsuario: number, userText: string) {
   };
 }
 
+function getSaoPauloDateInfo(): { isoDate: string; monthYearPtBr: string } {
+  const now = new Date();
+  const isoDate = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+  const monthYearPtBr = new Intl.DateTimeFormat('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    month: 'long',
+    year: 'numeric',
+  }).format(now);
+  return { isoDate, monthYearPtBr };
+}
+
 function buildConversationalSystemPrompt(ctxData: Awaited<ReturnType<typeof generateContextualInsightsData>>): string {
+  const { isoDate, monthYearPtBr } = getSaoPauloDateInfo();
   const c = ctxData.consolidated;
   const metasResumo =
     ctxData.metasAnalise.length > 0
@@ -1480,7 +1502,8 @@ function buildConversationalSystemPrompt(ctxData: Awaited<ReturnType<typeof gene
 
   return (
     `Você é o Gerente Financeiro FinAI, um especialista consultivo, empático, altamente qualificado e humano.\n` +
-    `Você está conversando diretamente com seu cliente ${ctxData.nome}.\n\n` +
+    `Você está conversando diretamente com seu cliente ${ctxData.nome}.\n` +
+    `DATA ATUAL DO SISTEMA (America/Sao_Paulo): ${isoDate} (${monthYearPtBr}).\n\n` +
     `DADOS FINANCEIROS EM TEMPO REAL DE ${ctxData.nome.toUpperCase()}:\n` +
     `- Perfil de investidor: ${ctxData.perfilInvestidor} (Renda mensal estimada: ${formatBRL(ctxData.rendaEstimada)})\n` +
     `- Saldo livre / disponível em contas: ${formatBRL(c.saldoLivre)}\n` +
@@ -1495,7 +1518,8 @@ function buildConversationalSystemPrompt(ctxData: Awaited<ReturnType<typeof gene
     `2. NUNCA responda em formato de relatório frio ou despejo de tópicos estáticos (evite fórmulas engessadas como "Insights Estratégicos para..."). Fale diretamente com ${ctxData.nome}.\n` +
     `3. Quando o usuário fizer uma pergunta (ex: "quanto falta para atingir minha meta?"), responda de forma direta e calorosa, apresentando os valores reais da meta dele, quanto já tem guardado, quanto falta em reais e em percentual, calculando o tempo restante ou valor faltante e dando um conselho prático ou encorajador.\n` +
     `4. NUNCA mencione termos técnicos, como "PostgreSQL", "banco de dados", "SQL", "tabelas", "entidades" ou desenvolvimento. A experiência deve ser 100% de um assistente financeiro premium.\n` +
-    `5. Seja claro, conciso, amigável e use formatação Markdown elegante (negrito em valores, listas quando útil).`
+    `5. Seja claro, conciso, amigável e use formatação Markdown elegante (negrito em valores, listas quando útil).\n` +
+    `6. Ao criar metas com data ou mês/ano especificado pelo usuário (ex: "julho de 2028"), preencha o parâmetro dataAlvo da ferramenta criar_meta_financeira exatamente no formato YYYY-MM-DD (ex: "2028-07-01" ou "2028-07-31"), nunca invente outra data.`
   );
 }
 

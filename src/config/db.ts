@@ -43,8 +43,18 @@ export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>)
   }
 }
 
-export function extractUserId(req: { headers?: Record<string, any>; query?: Record<string, any>; body?: Record<string, any> }): number {
-  const raw = req.headers?.['x-user-id'] ?? req.query?.idPessoa ?? req.body?.ID_PESSOA;
-  const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : 1;
+export class UnauthorizedError extends Error {
+  statusCode = 401;
+  constructor(message = 'Não autenticado. Faça login para continuar.') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
+export function extractUserId(req: { userId?: number; headers?: Record<string, any> }): number {
+  const parsed = Number(req.userId);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new UnauthorizedError();
+  }
+  return parsed;
 }

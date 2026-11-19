@@ -22,8 +22,10 @@ import {
   listParcelamentos,
   listRecorrencias,
   pagarParcelaRecord,
+  toggleRecorrenciaRecord,
   updateContaRecord,
   updateParcelamentoRecord,
+  updateRecorrenciaRecord,
   updateTransactionStatusRecord,
 } from '../services/financialService';
 
@@ -190,8 +192,10 @@ router.get('/transacoes', async (req: Request, res: Response) => {
     const idCategoria = req.query.idCategoria ? Number(req.query.idCategoria) : undefined;
     const idConta = req.query.idConta ? Number(req.query.idConta) : undefined;
     const limit = req.query.limit ? Number(req.query.limit) : undefined;
+    const startDate = req.query.startDate ? String(req.query.startDate) : undefined;
+    const endDate = req.query.endDate ? String(req.query.endDate) : undefined;
 
-    const transacoes = await listEnrichedTransactions(userId, { tipo, idCategoria, idConta, limit });
+    const transacoes = await listEnrichedTransactions(userId, { tipo, idCategoria, idConta, limit, startDate, endDate });
     return res.json({ success: true, transacoes });
   } catch (err: any) {
     console.error('GET /api/transacoes error:', err);
@@ -340,6 +344,102 @@ router.post('/recorrencias', async (req: Request, res: Response) => {
   }
 });
 
+router.put('/recorrencias/:id', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const idRecorrencia = Number(req.params.id);
+    if (!Number.isInteger(idRecorrencia) || idRecorrencia <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da recorrência inválido.' });
+    }
+
+    const body = req.body || {};
+    const rawValor = body.valor ?? body.VALOR ?? body.amount;
+    const valor = rawValor !== undefined ? Number(rawValor) : undefined;
+    if (valor !== undefined && (!Number.isFinite(valor) || valor <= 0)) {
+      return res.status(400).json({ success: false, message: 'O valor da recorrência deve ser maior que zero.' });
+    }
+
+    let frequencia: 'diaria' | 'semanal' | 'mensal' | 'anual' | undefined;
+    const rawFreq = body.frequencia ?? body.FREQUENCIA;
+    if (rawFreq !== undefined) {
+      const f = String(rawFreq).toLowerCase();
+      if (!['diaria', 'semanal', 'mensal', 'anual'].includes(f)) {
+        return res.status(400).json({ success: false, message: 'Frequência inválida.' });
+      }
+      frequencia = f as 'diaria' | 'semanal' | 'mensal' | 'anual';
+    }
+
+    let tipo: 'receita' | 'despesa' | 'transferencia' | undefined;
+    const rawTipo = body.tipo ?? body.TIPO;
+    if (rawTipo !== undefined) {
+      const t = String(rawTipo).toLowerCase();
+      tipo = t === 'receita' || t === 'e' ? 'receita' : t === 'transferencia' ? 'transferencia' : 'despesa';
+    }
+
+    const rawDia = body.dia_referencia ?? body.DIA_REFERENCIA ?? body.diaReferencia ?? body.dia_vencimento ?? body.diaVencimento;
+    const rawConta = body.id_conta ?? body.ID_CONTA ?? body.idConta;
+    const rawCat = body.id_categoria ?? body.ID_CATEGORIA ?? body.idCategoria;
+    const rawAtiva = body.ativa ?? body.ATIVA ?? body.ativo;
+
+    const recorrencia = await updateRecorrenciaRecord(userId, idRecorrencia, {
+      idConta: rawConta !== undefined ? Number(rawConta) : undefined,
+      idCategoria: rawCat !== undefined ? (rawCat === null ? null : Number(rawCat)) : undefined,
+      tipo,
+      descricao: body.descricao ?? body.DESCRICAO ?? body.description,
+      valor,
+      frequencia,
+      intervalo:
+        body.intervalo !== undefined || body.INTERVALO !== undefined
+          ? Number(body.intervalo ?? body.INTERVALO)
+          : undefined,
+      diaReferencia: rawDia !== undefined ? (rawDia === null ? null : Number(rawDia)) : undefined,
+      dataInicio:
+        body.data_inicio ?? body.DATA_INICIO ?? body.dataInicio
+          ? String(body.data_inicio ?? body.DATA_INICIO ?? body.dataInicio)
+          : undefined,
+      dataFim:
+        body.data_fim !== undefined || body.DATA_FIM !== undefined || body.dataFim !== undefined
+          ? (body.data_fim ?? body.DATA_FIM ?? body.dataFim) === null
+            ? null
+            : String(body.data_fim ?? body.DATA_FIM ?? body.dataFim)
+          : undefined,
+      ativa: rawAtiva !== undefined ? Boolean(rawAtiva) : undefined,
+    });
+
+    if (!recorrencia) {
+      return res.status(404).json({ success: false, message: 'Recorrência não encontrada.' });
+    }
+
+    return res.json({ success: true, recorrencia });
+  } catch (err: any) {
+    console.error('PUT /api/recorrencias/:id error:', err);
+    return res.status(400).json({ success: false, message: err?.message || 'Erro ao atualizar recorrência.' });
+  }
+});
+
+router.patch('/recorrencias/:id/toggle', async (req: Request, res: Response) => {
+  try {
+    const userId = extractUserId(req);
+    const idRecorrencia = Number(req.params.id);
+    if (!Number.isInteger(idRecorrencia) || idRecorrencia <= 0) {
+      return res.status(400).json({ success: false, message: 'ID da recorrência inválido.' });
+    }
+
+    const rawAtivo = req.body?.ativo ?? req.body?.ativa ?? req.body?.ATIVA;
+    const explicitAtiva = typeof rawAtivo === 'boolean' ? rawAtivo : undefined;
+
+    const recorrencia = await toggleRecorrenciaRecord(userId, idRecorrencia, explicitAtiva);
+    if (!recorrencia) {
+      return res.status(404).json({ success: false, message: 'Recorrência não encontrada.' });
+    }
+
+    return res.json({ success: true, recorrencia });
+  } catch (err: any) {
+    console.error('PATCH /api/recorrencias/:id/toggle error:', err);
+    return res.status(500).json({ success: false, message: 'Erro ao alternar status da recorrência.' });
+  }
+});
+
 router.delete('/recorrencias/:id', async (req: Request, res: Response) => {
   try {
     const userId = extractUserId(req);
@@ -418,7 +518,9 @@ router.delete('/transacoes/:id', async (req: Request, res: Response) => {
 router.get('/metrics', async (req: Request, res: Response) => {
   try {
     const userId = extractUserId(req);
-    const metrics = await getFinancialMetrics(userId);
+    const startDate = req.query.startDate ? String(req.query.startDate) : undefined;
+    const endDate = req.query.endDate ? String(req.query.endDate) : undefined;
+    const metrics = await getFinancialMetrics(userId, { startDate, endDate });
     return res.json({ success: true, ...metrics });
   } catch (err: any) {
     console.error('GET /api/metrics error:', err);
